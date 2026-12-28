@@ -1049,8 +1049,12 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_startWebDav(
     pass: JString,
 ) -> jni::sys::jstring {
     let scratch_dir = js(&mut env, &scratch);
-    let r = servers::init_bridge(&mut env, &scratch_dir)
-        .and_then(|_| servers::start_webdav(port as u16, &js(&mut env, &user), &js(&mut env, &pass)));
+    let user = js(&mut env, &user);
+    let pass = js(&mut env, &pass);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        servers::init_bridge(&mut env, &scratch_dir).and_then(|_| servers::start_webdav(port as u16, &user, &pass))
+    }))
+    .unwrap_or_else(|_| Err("Native server panicked".to_string()));
     status_str(&mut env, r)
 }
 
@@ -1069,8 +1073,12 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_startFtp(
     pass: JString,
 ) -> jni::sys::jstring {
     let scratch_dir = js(&mut env, &scratch);
-    let r = servers::init_bridge(&mut env, &scratch_dir)
-        .and_then(|_| servers::start_ftp(port as u16, &js(&mut env, &user), &js(&mut env, &pass)));
+    let user = js(&mut env, &user);
+    let pass = js(&mut env, &pass);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        servers::init_bridge(&mut env, &scratch_dir).and_then(|_| servers::start_ftp(port as u16, &user, &pass))
+    }))
+    .unwrap_or_else(|_| Err("Native server panicked".to_string()));
     status_str(&mut env, r)
 }
 

@@ -33,7 +33,7 @@ class WebDavService : Service() {
             val port = prefs.getString("webdav_port", "8080").toIntOrNull() ?: 8080
             try {
                 WebDavController.start(port, user, prefs.getString("webdav_pass", ""))
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 // WebDavController.status shows the reason in Settings
             }
         } else {
@@ -44,7 +44,7 @@ class WebDavService : Service() {
             val port = prefs.getString("ftp_port", "2121").toIntOrNull() ?: 2121
             try {
                 FtpController.start(port, user, prefs.getString("ftp_pass", ""))
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 // FtpController.status shows the reason in Settings
             }
         } else {

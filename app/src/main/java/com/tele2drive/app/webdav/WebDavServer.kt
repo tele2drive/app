@@ -1,6 +1,7 @@
 package com.tele2drive.app.webdav
 
 import android.os.Environment
+import com.tele2drive.app.PrefsStore
 import com.tele2drive.app.T2DEngine
 import com.tele2drive.app.core.NativeCore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,20 +27,30 @@ object WebDavController {
     @Synchronized
     fun start(port: Int, user: String, pass: String) {
         if (running && port == activePort && user == activeUser && pass == activePass) return
-        NativeCore.stopWebDav()
-        running = false
-        status.value = "Starting…"
-        val scratch = File(T2DEngine.app.cacheDir, "ftp-scratch").apply { mkdirs() }
-        val err = NativeCore.startWebDav(scratch.path, port, user, pass)
-        if (err.isNotEmpty()) {
-            status.value = err
-            throw IllegalStateException(err)
+        val prefs = PrefsStore(T2DEngine.app)
+        // Marker: set before the native call and cleared after it. Still set on the next start = the app died mid-start.
+        val crashed = prefs.getBool("webdav_native_pending", false)
+        prefs.setBool("webdav_native_pending", true)
+        try {
+            if (crashed) status.value = "The last start crashed the app. Starting again…"
+            NativeCore.stopWebDav()
+            running = false
+            status.value = "Starting…"
+            val scratch = File(T2DEngine.app.cacheDir, "ftp-scratch").apply { mkdirs() }
+            val err = NativeCore.startWebDav(scratch.path, port, user, pass)
+            if (err.isNotEmpty()) throw IllegalStateException(err)
+            running = true
+            activePort = port
+            activeUser = user
+            activePass = pass
+            status.value = "Listening on 127.0.0.1:$port"
+        } catch (t: Throwable) {
+            running = false
+            status.value = t.message ?: t.javaClass.simpleName
+            throw IllegalStateException(status.value, t)
+        } finally {
+            prefs.setBool("webdav_native_pending", false)
         }
-        running = true
-        activePort = port
-        activeUser = user
-        activePass = pass
-        status.value = "Listening on 127.0.0.1:$port"
     }
 
     @Synchronized
@@ -80,20 +91,29 @@ object FtpController {
     @Synchronized
     fun start(port: Int, user: String, pass: String) {
         if (running && port == activePort && user == activeUser && pass == activePass) return
-        NativeCore.stopFtp()
-        running = false
-        status.value = "Starting…"
-        val scratch = File(T2DEngine.app.cacheDir, "ftp-scratch").apply { mkdirs() }
-        val err = NativeCore.startFtp(scratch.path, port, user, pass)
-        if (err.isNotEmpty()) {
-            status.value = err
-            throw IllegalStateException(err)
+        val prefs = PrefsStore(T2DEngine.app)
+        val crashed = prefs.getBool("ftp_native_pending", false)
+        prefs.setBool("ftp_native_pending", true)
+        try {
+            if (crashed) status.value = "The last start crashed the app. Starting again…"
+            NativeCore.stopFtp()
+            running = false
+            status.value = "Starting…"
+            val scratch = File(T2DEngine.app.cacheDir, "ftp-scratch").apply { mkdirs() }
+            val err = NativeCore.startFtp(scratch.path, port, user, pass)
+            if (err.isNotEmpty()) throw IllegalStateException(err)
+            running = true
+            activePort = port
+            activeUser = user
+            activePass = pass
+            status.value = "Listening on 127.0.0.1:$port"
+        } catch (t: Throwable) {
+            running = false
+            status.value = t.message ?: t.javaClass.simpleName
+            throw IllegalStateException(status.value, t)
+        } finally {
+            prefs.setBool("ftp_native_pending", false)
         }
-        running = true
-        activePort = port
-        activeUser = user
-        activePass = pass
-        status.value = "Listening on 127.0.0.1:$port"
     }
 
     @Synchronized
