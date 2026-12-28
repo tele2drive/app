@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
@@ -83,12 +84,16 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
         if (!text.startsWith("/t2d")) return
         File(filesDir, "bot_channel_id").writeText(m.chatId.toString())
         io {
-            send(
+            // Bots cannot edit a user's message, so remove the command and post a ✅ that disappears.
+            runCatching { send(TdApi.DeleteMessages(m.chatId, longArrayOf(m.id), true)) }
+            val ok = send(
                 TdApi.SendMessage(
                     m.chatId, null, null, null, null,
-                    TdApi.InputMessageText(TdApi.FormattedText("Connected. Return to Tele2Drive.", null), null, false),
+                    TdApi.InputMessageText(TdApi.FormattedText("✅", null), null, false),
                 )
             )
+            delay(4_000)
+            runCatching { send(TdApi.DeleteMessages(m.chatId, longArrayOf(ok.id), true)) }
         }
     }
     fun submitCode(code: String) = io { send(TdApi.CheckAuthenticationCode(code)) }
@@ -185,8 +190,18 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
      * other posts never hide db.json (which previously caused a second db.json).
      */
     suspend fun readPinnedDb(chatId: Long): Pair<Long, ByteArray>? {
+        if (slot == "bot") {
+            // Bots cannot read chat history: use the channel's pinned message instead.
+            val pinnedId = send(TdApi.GetChat(chatId)).pinnedMessageId
+            if (pinnedId == 0L) return null
+            val msg = runCatching { send(TdApi.GetMessage(chatId, pinnedId)) }.getOrNull() ?: return null
+            val doc = (msg.content as? TdApi.MessageDocument)?.document ?: return null
+            if (doc.fileName != "db.json") return null
+            val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
+            return msg.id to File(file.local.path).readBytes()
+        }
         // Fast path: remember db.json's message id, and fetch just that one message.
-        val idFile = File(filesDir, "db_message_id")
+        val idFile = File(filesDir, "db_message_id_$slot")
         val cachedId = idFile.takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
         if (cachedId != null) {
             val msg = runCatching { send(TdApi.GetMessage(chatId, cachedId)) }.getOrNull()
@@ -209,7 +224,7 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
             from = batch.last().id
         }
         val msg = found ?: return null
-        File(filesDir, "db_message_id").writeText(msg.id.toString())
+        File(filesDir, "db_message_id_$slot").writeText(msg.id.toString())
         val doc = (msg.content as TdApi.MessageDocument).document
         val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
         return msg.id to File(file.local.path).readBytes()
