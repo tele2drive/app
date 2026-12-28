@@ -1,0 +1,10 @@
+*.iml
+.gradle/
+local.properties
+build/
+app/build/
+app/src/main/jniLibs/
+core/target/
+.idea/
+.DS_Store
+apks/
