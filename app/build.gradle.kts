@@ -51,4 +51,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Prebuilt TDLib for Android (replaces the 40-minute source build in CI).
+    implementation("io.github.tdlib-android:core:0.1.7")
 }

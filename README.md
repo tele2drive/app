@@ -4,7 +4,7 @@ Encrypted photo & video backup to a private Telegram channel ("T2D").
 
 ## Setup (nothing manual)
 - CI fetches API id/hash from https://tele2drive.github.io/api/get at build time (never committed).
-- CI clones tdlib/td and builds TDLib for Android with TDLib's own Docker recipe, then copies the Java bindings and `libtdjni.so` into the app.
+- TDLib comes as a prebuilt Maven AAR: `io.github.tdlib-android:core:0.1.7` (see `app/build.gradle.kts`). No source build in CI.
 - CI builds the Rust core for four ABIs and produces one universal APK.
 
 ## Channel and db.json (v3)
