@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 
 env:
+  # TDLib source ref. Pin to a release tag once you pick one.
   TDLIB_REF: master
 
 jobs:
@@ -15,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: get t2d telegram api creds
+      - name: Fetch Telegram API credentials
         run: |
           curl -fsSL https://tele2drive.github.io/api/get -o creds.json
           ID="$(jq -r '.id' creds.json)"
@@ -32,22 +33,23 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: cmake n ndk
+      - name: Install Android NDK and CMake
+        # The runner already ships the Android SDK; use its sdkmanager directly.
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          set -e
+          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | sort -V | tail -n1)/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - name: td
+      - name: Clone TDLib
         run: git clone --depth 1 --branch "$TDLIB_REF" https://github.com/tdlib/td.git td-src
 
-      - name: td build
+      - name: Build TDLib (its own Android Docker build)
         working-directory: td-src/example/android
         run: docker build --output "$GITHUB_WORKSPACE/tdlib-out" .
 
-      - name: td link
+      - name: Install TDLib Java bindings and native libs
         run: |
           set -e
           TDAPI="$(find tdlib-out -name TdApi.java | head -n1)"
@@ -74,7 +76,7 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: core
+      - name: Build Rust core for all ABIs
         working-directory: core
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 -o ../app/src/main/jniLibs build --release
 
@@ -82,7 +84,7 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: apk
+      - name: Build universal APK
         run: gradle :app:assembleRelease --no-daemon
 
       - uses: actions/upload-artifact@v4

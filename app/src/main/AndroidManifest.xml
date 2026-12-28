@@ -7,8 +7,7 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
     <application
-        android:icon="@mipmap/ic_launcher"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:label="Tele2Drive"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
