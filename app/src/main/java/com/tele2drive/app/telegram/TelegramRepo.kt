@@ -112,6 +112,18 @@ class TelegramRepo(private val filesDir: File) {
      * Creates one only when none exists, so the user never gets a second channel.
      */
     suspend fun findOrCreateChannel(): Long {
+        // Fast path: remember the channel id, and only check that it still exists.
+        val cached = File(filesDir, "channel_id").takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
+        if (cached != null) {
+            val ok = runCatching { send(TdApi.GetChat(cached)) }.getOrNull()
+            if (ok != null && ok.title == Config.CHANNEL_TITLE && (ok.type as? TdApi.ChatTypeSupergroup)?.isChannel == true) return cached
+        }
+        val found = findChannelSlow()
+        File(filesDir, "channel_id").writeText(found.toString())
+        return found
+    }
+
+    private suspend fun findChannelSlow(): Long {
         val lists = listOf<TdApi.ChatList>(TdApi.ChatListMain(), TdApi.ChatListArchive())
         for (list in lists) {
             // TDLib loads chats lazily; keep going until it reports there are no more.
@@ -139,6 +151,17 @@ class TelegramRepo(private val filesDir: File) {
      * other posts never hide db.json (which previously caused a second db.json).
      */
     suspend fun readPinnedDb(chatId: Long): Pair<Long, ByteArray>? {
+        // Fast path: db.json is the pinned message, so fetch just that one message.
+        val pinnedId = runCatching { send(TdApi.GetChat(chatId)).pinnedMessageId }.getOrDefault(0L)
+        if (pinnedId != 0L) {
+            val msg = runCatching { send(TdApi.GetMessage(chatId, pinnedId)) }.getOrNull()
+            val doc = (msg?.content as? TdApi.MessageDocument)?.document
+            if (msg != null && doc?.fileName == "db.json") {
+                val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
+                return msg.id to File(file.local.path).readBytes()
+            }
+        }
+        // Slow fallback: walk the history (only when the pinned message is not db.json).
         var from = 0L
         var found: TdApi.Message? = null
         while (true) {
