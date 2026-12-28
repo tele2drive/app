@@ -15,7 +15,7 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         // Universal APK: one file that runs on every common Android CPU.
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86") }
+        ndk { abiFilters += listOf("arm64-v8a") }
         // Filled by CI from https://tele2drive.github.io/api/get (env vars set in the workflow).
         buildConfigField("int", "API_ID", "${System.getenv("T2D_API_ID")?.takeIf { it.isNotBlank() } ?: "0"}")
         buildConfigField("String", "API_HASH", "\"${System.getenv("T2D_API_HASH") ?: ""}\"")
@@ -23,7 +23,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // Debug key so the APK is installable without a keystore. Replace before public release.
             signingConfig = signingConfigs.getByName("debug")
         }
@@ -58,4 +59,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // Prebuilt TDLib for Android (replaces the 40-minute source build in CI).
     implementation("io.github.tdlib-android:core:0.1.7")
+    implementation("org.nanohttpd:nanohttpd:2.3.1")
 }

@@ -1,9 +1,18 @@
 package com.tele2drive.app.ui
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.IntentSender
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -18,8 +27,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -30,7 +41,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,6 +53,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.tele2drive.app.Config
 import com.tele2drive.app.Step
 import com.tele2drive.app.T2DViewModel
@@ -45,6 +62,10 @@ import com.tele2drive.app.Transfer
 import com.tele2drive.app.UiState
 import com.tele2drive.app.data.Entry
 import com.tele2drive.app.media.MediaPerms
+import com.tele2drive.app.media.Perms
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -67,14 +88,47 @@ fun AppRoot(vm: T2DViewModel) {
         RemoveOriginalsDialog(onYes = { vm.answerConsent(true) }, onNo = { vm.answerConsent(false) })
     }
 
-    if (s.step == Step.Home) {
-        MainScreen(s, vm, snack)
-    } else {
-        AuthScreen(s, vm, snack)
-    }
+    if (s.step == Step.Home) MainScreen(s, vm, snack) else AuthScreen(s, vm, snack)
 }
 
-// ---------- login flow ----------
+// ---------- permissions state (refreshes when the app resumes or a request returns) ----------
+
+data class PermState(val media: Boolean, val notif: Boolean, val battery: Boolean, val allFiles: Boolean)
+class PermHolder(val state: PermState, val refresh: () -> Unit)
+
+@Composable
+private fun rememberPerms(): PermHolder {
+    val ctx = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    var tick by remember { mutableIntStateOf(0) }
+    DisposableEffect(owner) {
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) tick++ }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+    val state = remember(tick) {
+        PermState(Perms.media(ctx), Perms.notifications(ctx), Perms.batteryUnrestricted(ctx), Perms.allFiles())
+    }
+    return PermHolder(state) { tick++ }
+}
+
+private fun openBatterySettings(ctx: Context) {
+    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}"))
+    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    ctx.startActivity(i)
+}
+
+private fun openAllFilesSettings(ctx: Context) {
+    val i = if (Build.VERSION.SDK_INT >= 30) {
+        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+    } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+    }
+    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    ctx.startActivity(i)
+}
+
+// ---------- login flow + permissions step ----------
 
 @Composable
 private fun AuthScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
@@ -111,7 +165,50 @@ private fun AuthScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
                 )
                 Step.Setup -> SetupScreen { pw, confirm, hint -> vm.submitSetup(pw, confirm, hint) }
                 Step.Unlock -> UnlockScreen(s.hint) { vm.unlock(it) }
+                Step.Permissions -> PermissionsScreen { vm.continueFromPermissions() }
                 Step.Home -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionsScreen(onContinue: () -> Unit) {
+    val ctx = LocalContext.current
+    val p = rememberPerms()
+    val mediaL = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { p.refresh() }
+    val notifL = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { p.refresh() }
+
+    Header("Set up Tele2Drive", "Allow these so backups run reliably. Photos and videos are required.")
+    PermRow("Photos & videos", "Required to find what to back up.", p.state.media) {
+        mediaL.launch(MediaPerms.required())
+    }
+    if (Build.VERSION.SDK_INT >= 33) {
+        PermRow("Notifications", "Shows backup progress.", p.state.notif) {
+            notifL.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    PermRow("Unrestricted battery", "Stops Android from pausing backups in the background.", p.state.battery) {
+        openBatterySettings(ctx)
+    }
+    PermRow("All files access", "Lets the Files tab browse and delete files.", p.state.allFiles) {
+        openAllFilesSettings(ctx)
+    }
+    PrimaryButton("Continue", enabled = p.state.media, onClick = onContinue)
+}
+
+@Composable
+private fun PermRow(title: String, body: String, granted: Boolean, onGrant: () -> Unit) {
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                Text(body, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (granted) {
+                Icon(Icons.Filled.Check, contentDescription = "Granted", tint = MaterialTheme.colorScheme.primary)
+            } else {
+                OutlinedButton(onClick = onGrant) { Text("Allow") }
             }
         }
     }
@@ -122,8 +219,10 @@ private fun AuthScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
 @Composable
 private fun MainScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val labels = listOf("Drive", "Downloaded", "Transfers", "Settings")
-    val icons = listOf(Icons.Filled.Home, Icons.Filled.Check, Icons.Filled.Refresh, Icons.Filled.Settings)
+    val labels = listOf("Drive", "Downloaded", "Files", "Transfers", "Settings")
+    val icons = listOf(Icons.Filled.Home, Icons.Filled.Check, Icons.Filled.List, Icons.Filled.Refresh, Icons.Filled.Settings)
+    val p = rememberPerms()
+    val mediaL = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { p.refresh() }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text(labels[tab], fontWeight = FontWeight.SemiBold) }) },
@@ -142,9 +241,17 @@ private fun MainScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
         floatingActionButton = {
             if (tab == 0) {
                 ExtendedFloatingActionButton(
-                    onClick = { vm.startBackup() },
+                    onClick = { if (p.state.media) vm.startBackup() else mediaL.launch(MediaPerms.required()) },
                     icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                    text = { Text(if (s.running) "Backing up…" else "Back up") },
+                    text = {
+                        Text(
+                            when {
+                                !p.state.media -> "Allow access"
+                                s.running -> "Backing up…"
+                                else -> "Back up"
+                            }
+                        )
+                    },
                 )
             }
         },
@@ -152,10 +259,11 @@ private fun MainScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
     ) { pad ->
         Box(Modifier.padding(pad).fillMaxSize()) {
             when (tab) {
-                0 -> DriveTab(s) { vm.restore(listOf(it)) }
+                0 -> DriveTab(s, vm, p.state.media, { mediaL.launch(MediaPerms.required()) }) { vm.restore(listOf(it)) }
                 1 -> DownloadedTab(s) { vm.restore(s.archive) }
-                2 -> TransfersTab(s)
-                else -> SettingsTab(s) { vm.setRemoveOriginals(it) }
+                2 -> FilesTab(p.state.allFiles)
+                3 -> TransfersTab(s)
+                else -> SettingsTab(s, vm, p.state)
             }
         }
     }
@@ -164,7 +272,7 @@ private fun MainScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
 // ---------- Drive ----------
 
 @Composable
-private fun DriveTab(s: UiState, onRestore: (Entry) -> Unit) {
+private fun DriveTab(s: UiState, vm: T2DViewModel, mediaGranted: Boolean, onGrantMedia: () -> Unit, onRestore: (Entry) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableIntStateOf(0) }
@@ -176,7 +284,7 @@ private fun DriveTab(s: UiState, onRestore: (Entry) -> Unit) {
     }
 
     LazyColumn(
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
@@ -184,6 +292,18 @@ private fun DriveTab(s: UiState, onRestore: (Entry) -> Unit) {
                 Text("Your archive", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                 IconButton(onClick = { searching = !searching }) {
                     Icon(Icons.Filled.Search, contentDescription = "Search")
+                }
+            }
+        }
+        if (!mediaGranted) {
+            item {
+                ElevatedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Photos and videos are not accessible yet.", style = MaterialTheme.typography.bodyMedium)
+                        OutlinedButton(onClick = onGrantMedia, modifier = Modifier.fillMaxWidth()) {
+                            Text("Allow photo & video access")
+                        }
+                    }
                 }
             }
         }
@@ -218,7 +338,7 @@ private fun DriveTab(s: UiState, onRestore: (Entry) -> Unit) {
                 )
             }
         }
-        items(shown, key = { it.mediaId }) { e -> FileRow(e, onRestore) }
+        items(shown, key = { it.mediaId }) { e -> FileRow(e, vm, onRestore) }
     }
 }
 
@@ -256,7 +376,7 @@ private fun StorageCard(list: List<Entry>) {
 }
 
 @Composable
-private fun FileRow(e: Entry, onRestore: (Entry) -> Unit) {
+private fun FileRow(e: Entry, vm: T2DViewModel, onRestore: (Entry) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val cs = MaterialTheme.colorScheme
     val (tileColor, tileText) = when (kindOf(e.mime)) {
@@ -265,12 +385,7 @@ private fun FileRow(e: Entry, onRestore: (Entry) -> Unit) {
         else -> cs.secondaryContainer to "FILE"
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(tileColor),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(tileText, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-        }
+        ThumbTile(e, vm, tileColor, tileText)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(e.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
@@ -291,12 +406,31 @@ private fun FileRow(e: Entry, onRestore: (Entry) -> Unit) {
     }
 }
 
+/** Preview from the channel (decrypted and cached). Falls back to a coloured label. */
+@Composable
+private fun ThumbTile(e: Entry, vm: T2DViewModel, color: Color, label: String) {
+    val file by produceState<File?>(initialValue = null, e.mediaId) {
+        value = withContext(Dispatchers.IO) { vm.thumbnailFile(e) }
+    }
+    val bmp = remember(file) { file?.let { BitmapFactory.decodeFile(it.path)?.asImageBitmap() } }
+    Box(
+        Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(color),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bmp != null) {
+            Image(bmp, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
 // ---------- Downloaded ----------
 
 @Composable
 private fun DownloadedTab(s: UiState, onRestoreAll: () -> Unit) {
     LazyColumn(
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
@@ -326,6 +460,108 @@ private fun DownloadedTab(s: UiState, onRestoreAll: () -> Unit) {
     }
 }
 
+// ---------- Files (device browser with delete) ----------
+
+@Composable
+private fun FilesTab(allFiles: Boolean) {
+    val ctx = LocalContext.current
+    val root = Environment.getExternalStorageDirectory()
+    var dirPath by rememberSaveable { mutableStateOf(root.absolutePath) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var pending by remember { mutableStateOf<File?>(null) }
+    val dir = File(dirPath)
+    val entries = remember(dirPath, refresh, allFiles) {
+        dir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { dirPath = dir.parent ?: dirPath }, enabled = dirPath != root.absolutePath) {
+                    Icon(Icons.Filled.ArrowBack, contentDescription = "Up")
+                }
+                Text(
+                    dir.absolutePath.removePrefix(root.absolutePath).ifEmpty { "/" },
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = { refresh++ }) { Icon(Icons.Filled.Refresh, contentDescription = "Refresh") }
+            }
+        }
+        if (!allFiles) {
+            item {
+                ElevatedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Allow access to all files to browse and delete them here.", style = MaterialTheme.typography.bodyMedium)
+                        Button(onClick = { openAllFilesSettings(ctx) }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Allow access to all files")
+                        }
+                    }
+                }
+            }
+        }
+        if (entries.isEmpty()) {
+            item { EmptyState(title = "Empty folder", body = "Nothing here, or access to files is not allowed yet.") }
+        }
+        items(entries, key = { it.absolutePath }) { f ->
+            ElevatedCard(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = f.isDirectory) { dirPath = f.absolutePath }
+                        .padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(f.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            if (f.isDirectory) "Folder" else sizeText(f.length()),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    FileMenu(onDelete = { pending = f })
+                }
+            }
+        }
+    }
+
+    pending?.let { f ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Delete ${f.name}?") },
+            text = { Text(if (f.isDirectory) "The folder and everything inside it will be deleted. This cannot be undone." else "This cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        runCatching { if (f.isDirectory) f.deleteRecursively() else f.delete() }
+                        pending = null
+                        refresh++
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) { Text("Delete") }
+            },
+            dismissButton = { OutlinedButton(onClick = { pending = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun FileMenu(onDelete: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(text = { Text("Delete") }, onClick = { open = false; onDelete() })
+        }
+    }
+}
+
 // ---------- Transfers ----------
 
 @Composable
@@ -334,7 +570,7 @@ private fun TransfersTab(s: UiState) {
     val list = s.transfers.filter { it.upload == (tab == 0) }
 
     LazyColumn(
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
@@ -377,9 +613,11 @@ private fun TransferRow(t: Transfer) {
 // ---------- Settings ----------
 
 @Composable
-private fun SettingsTab(s: UiState, onRemoveToggle: (Boolean) -> Unit) {
+private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
+    val ctx = LocalContext.current
+    val mediaL = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
     LazyColumn(
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
@@ -399,27 +637,52 @@ private fun SettingsTab(s: UiState, onRemoveToggle: (Boolean) -> Unit) {
                 Text("Connected to Telegram", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        item { SectionTitle("Backup") }
+        item { SwitchRow("Back up all photos", "Runs when the app opens and on Back up", s.backupPhotos) { vm.setBackupPhotos(it) } }
+        item { SwitchRow("Back up all videos", "Runs when the app opens and on Back up", s.backupVideos) { vm.setBackupVideos(it) } }
+        item { SwitchRow("Remove originals after upload", "Asks for confirmation when you turn it on", s.removeOriginals) { vm.setRemoveOriginals(it) } }
         item { SectionTitle("Vault") }
         item { SettingRow("Telegram channel", "${Config.CHANNEL_TITLE} · private") }
         item { SettingRow("Password hint", s.hint.ifBlank { "Not set" }) }
-        item { SectionTitle("Backup") }
+        item { SectionTitle("File server (WebDAV)") }
         item {
-            ElevatedCard(Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Remove originals after upload", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Asks for confirmation when you turn it on",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(checked = s.removeOriginals, onCheckedChange = onRemoveToggle)
+            SwitchRow("Share files over WebDAV", "Lets file managers on your Wi-Fi browse, upload and delete files. Login required.", s.webdavOn) { vm.setWebDav(it) }
+        }
+        if (s.webdavOn) {
+            item { SettingRow("Address", s.webdavAddress) }
+            item { SettingRow("Username", s.webdavUser) }
+            item { SettingRow("Password", s.webdavPass) }
+            item {
+                OutlinedButton(onClick = { vm.regenerateWebDavPassword() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("New password")
                 }
             }
         }
+        item { SectionTitle("Permissions") }
+        item {
+            PermRow("Photos & videos", "Needed for backup", perms.media) { mediaL.launch(MediaPerms.required()) }
+        }
+        item {
+            PermRow("Unrestricted battery", "Stops Android from pausing backups", perms.battery) { openBatterySettings(ctx) }
+        }
+        item {
+            PermRow("All files access", "Used by the Files tab", perms.allFiles) { openAllFilesSettings(ctx) }
+        }
         item { SectionTitle("About") }
         item { SettingRow("Version", "0.1.0") }
+    }
+}
+
+@Composable
+private fun SwitchRow(title: String, body: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                Text(body, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(checked = checked, onCheckedChange = onChange)
+        }
     }
 }
 

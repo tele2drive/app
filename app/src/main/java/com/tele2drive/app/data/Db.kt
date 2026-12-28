@@ -14,6 +14,7 @@ data class Entry(
     val size: Long,
     val parts: List<Long>,
     val date: Long = 0,
+    val thumb: Long = 0,
 )
 
 /**
@@ -41,6 +42,7 @@ class Db(
                     .put("mime", e.mime)
                     .put("size", e.size)
                     .put("date", e.date)
+                    .put("thumb", e.thumb)
                     .put("parts", JSONArray(e.parts))
             )
         }
@@ -81,6 +83,7 @@ class Db(
                     size = j.getLong("size"),
                     parts = (0 until pa.length()).map { pa.getLong(it) },
                     date = j.optLong("date", 0),
+                    thumb = j.optLong("thumb", 0),
                 )
             }
             return Db(h.salt, h.pwdHash, h.hint, list)

@@ -25,8 +25,8 @@ object Crypto {
         roundTrip(dir, cipher) { i, o -> NativeCore.decryptFile(key, i, o) }
 
     private fun roundTrip(dir: File, input: ByteArray, op: (String, String) -> Unit): ByteArray {
-        val a = File(dir, "rt_in.tmp")
-        val b = File(dir, "rt_out.tmp")
+        val a = File.createTempFile("rt_in", ".tmp", dir)
+        val b = File.createTempFile("rt_out", ".tmp", dir)
         try {
             a.writeBytes(input)
             op(a.path, b.path)

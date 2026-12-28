@@ -13,6 +13,8 @@ import com.tele2drive.app.data.Entry
 import com.tele2drive.app.media.MediaItem
 import com.tele2drive.app.media.MediaPerms
 import com.tele2drive.app.media.MediaScan
+import com.tele2drive.app.media.Perms
+import com.tele2drive.app.webdav.WebDavController
 import com.tele2drive.app.media.saveToDownloads
 import com.tele2drive.app.telegram.AuthStep
 import com.tele2drive.app.telegram.TelegramRepo
@@ -26,7 +28,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.security.SecureRandom
 
-enum class Step { Loading, Phone, Code, TgPassword, Setup, Unlock, Home }
+enum class Step { Loading, Phone, Code, TgPassword, Setup, Unlock, Permissions, Home }
 
 /** One upload or download shown in the Transfers tab. */
 data class Transfer(
@@ -54,11 +56,18 @@ data class UiState(
     val restoring: Boolean = false,
     val done: Int = 0,
     val total: Int = 0,
+    val backupPhotos: Boolean = true,
+    val backupVideos: Boolean = true,
+    val webdavOn: Boolean = false,
+    val webdavUser: String = "",
+    val webdavPass: String = "",
+    val webdavAddress: String = "",
 )
 
 class T2DViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx = app
     private val work = File(app.cacheDir, "t2d").apply { mkdirs() }
+    private val thumbDir = File(app.cacheDir, "thumbs").apply { mkdirs() }
     private val prefs = PrefsStore(app)
     private val tg = TelegramRepo(app.filesDir)
 
@@ -76,6 +85,13 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     private var nextTransferId = 1L
 
     init {
+        _ui.update {
+            it.copy(
+                backupPhotos = prefs.getBool("backup_photos", true),
+                backupVideos = prefs.getBool("backup_videos", true),
+            )
+        }
+        if (prefs.getBool("webdav_on", false)) startWebDav()
         tg.start()
         viewModelScope.launch { tg.auth.collect { onAuth(it) } }
         viewModelScope.launch { tg.errors.collect { post(it) } }
@@ -107,7 +123,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(phone = prefs.phone()) }
         goTo(Step.Loading, "Finding your T2D channel…")
         chatId = tg.findOrCreateChannel()
-        pinned = tg.readPinnedDb(chatId)
+        pinned = tg.readPinnedDb(chatId)?.let { it }
         val p = pinned
         if (p == null) {
             goTo(Step.Setup, "")
@@ -133,7 +149,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 pinned = msgId to f.readBytes()
                 metaKey = mk
                 db = d
-                enterHome("Vault ready")
+                goTo(Step.Permissions, "")
             }
         }
     }
@@ -148,8 +164,11 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         val mk = Crypto.metaKey(pw, h.salt)
         db = Db.decode(work, mk, p.second)
         metaKey = mk
-        enterHome("Vault unlocked")
+        goTo(Step.Permissions, "")
     }
+
+    /** Called from the permissions screen. */
+    fun continueFromPermissions() = enterHome("Vault ready")
 
     private fun enterHome(status: String) {
         val d = db
@@ -161,6 +180,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 showConsent = true,
             )
         }
+        val st = _ui.value
+        if (MediaPerms.granted(ctx) && (st.backupPhotos || st.backupVideos)) startBackup()
     }
 
     /** Dialog answer. "Yes" needs the checkbox, so this is always a deliberate choice. */
@@ -179,6 +200,16 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setBackupPhotos(on: Boolean) {
+        prefs.setBool("backup_photos", on)
+        _ui.update { it.copy(backupPhotos = on) }
+    }
+
+    fun setBackupVideos(on: Boolean) {
+        prefs.setBool("backup_videos", on)
+        _ui.update { it.copy(backupVideos = on) }
+    }
+
     fun clearDeleteRequest() = _ui.update { it.copy(deleteRequest = null) }
 
     // ---------- backup ----------
@@ -192,15 +223,23 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             }
             val mk = metaKey ?: return@launchSafe
             val d = db ?: return@launchSafe
+            val st = _ui.value
             val already = d.entries.map { it.mediaId }.toHashSet()
-            val todo = MediaScan.list(ctx).filter { it.id !in already }
+            val todo = MediaScan.list(ctx).filter { item ->
+                item.id !in already && when (kindOfMime(item.mime)) {
+                    1 -> st.backupPhotos
+                    2 -> st.backupVideos
+                    else -> false
+                }
+            }
             _ui.update { it.copy(running = true, done = 0, total = todo.size, status = "Backing up ${todo.size} files…") }
 
             todo.forEachIndexed { i, item ->
                 val tid = addTransfer(item.name, upload = true)
                 try {
                     val parts = backupOne(item, mk, tid)
-                    d.entries.add(Entry(item.id, item.name, item.mime, item.size, parts, item.date))
+                    val thumb = runCatching { uploadThumb(item, mk) }.getOrDefault(0L)
+                    d.entries.add(Entry(item.id, item.name, item.mime, item.size, parts, item.date, thumb))
                     saveDb(d)
                     finishTransfer(tid)
                 } catch (e: Exception) {
@@ -243,6 +282,35 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             for (i in 1..count) File("$prefix.%03d".format(i)).delete()
         }
         return ids
+    }
+
+    /** Encrypted JPEG preview, uploaded as its own small message. Returns its message id (0 = none). */
+    private suspend fun uploadThumb(item: MediaItem, key: ByteArray): Long {
+        val bytes = MediaScan.thumbnail(ctx, item.uri) ?: return 0L
+        val enc = Crypto.encryptBytes(work, key, bytes)
+        val f = File(work, randomName()).apply { writeBytes(enc) }
+        return try {
+            tg.sendFile(chatId, f.path)
+        } finally {
+            f.delete()
+        }
+    }
+
+    /** Decrypted preview file for the Drive list. Cached. Null if the item has no preview. */
+    suspend fun thumbnailFile(e: Entry): File? {
+        if (e.thumb == 0L) return null
+        val out = File(thumbDir, "${e.mediaId}.jpg")
+        if (out.exists()) return out
+        val mk = metaKey ?: return null
+        return try {
+            val (fileId, src) = tg.downloadDocument(chatId, e.thumb)
+            val enc = src.readBytes()
+            tg.releaseFile(fileId)
+            out.writeBytes(Crypto.decryptBytes(work, mk, enc))
+            out
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun saveDb(d: Db) {
@@ -325,6 +393,51 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         })
     }
 
+    // ---------- WebDAV file server ----------
+
+    fun setWebDav(on: Boolean) {
+        prefs.setBool("webdav_on", on)
+        if (on) {
+            startWebDav()
+        } else {
+            WebDavController.stop()
+            _ui.update { it.copy(webdavOn = false, webdavAddress = "") }
+        }
+    }
+
+    fun regenerateWebDavPassword() {
+        prefs.setString("webdav_pass", randomPass())
+        if (WebDavController.running) startWebDav()
+    }
+
+    private fun startWebDav() {
+        if (!Perms.allFiles()) {
+            prefs.setBool("webdav_on", false)
+            _ui.update { it.copy(webdavOn = false) }
+            post("Allow all files access first (Settings → Permissions)")
+            return
+        }
+        val user = prefs.getString("webdav_user", "tele2drive")
+        val pass = prefs.getString("webdav_pass", "").ifBlank { randomPass().also { prefs.setString("webdav_pass", it) } }
+        try {
+            WebDavController.start(WEBDAV_PORT, user, pass)
+            val host = WebDavController.lanAddress() ?: "phone-ip"
+            _ui.update {
+                it.copy(webdavOn = true, webdavUser = user, webdavPass = pass, webdavAddress = "http://$host:$WEBDAV_PORT/")
+            }
+        } catch (e: Exception) {
+            prefs.setBool("webdav_on", false)
+            _ui.update { it.copy(webdavOn = false) }
+            post("File server failed to start: ${e.message ?: "unknown error"}")
+        }
+    }
+
+    private fun randomPass(): String {
+        val alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+        val rng = SecureRandom()
+        return (1..16).map { alphabet[rng.nextInt(alphabet.length)] }.joinToString("")
+    }
+
     // ---------- helpers ----------
 
     private fun randomName(): String = ByteArray(12).also { SecureRandom().nextBytes(it) }.toHex()
@@ -342,4 +455,13 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 post(e.message ?: "Something went wrong")
             }
         }
+}
+
+private const val WEBDAV_PORT = 8080
+
+/** 1 = photo, 2 = video, 3 = other. */
+private fun kindOfMime(mime: String): Int = when {
+    mime.startsWith("image/") -> 1
+    mime.startsWith("video/") -> 2
+    else -> 3
 }

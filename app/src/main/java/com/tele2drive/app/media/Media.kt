@@ -5,12 +5,24 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.IntentSender
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
+import java.io.File
 
-data class MediaItem(val id: Long, val uri: Uri, val name: String, val mime: String, val size: Long, val date: Long)
+data class MediaItem(
+    val id: Long,
+    val uri: Uri,
+    val name: String,
+    val mime: String,
+    val size: Long,
+    val date: Long,
+)
 
 object MediaPerms {
     fun required(): Array<String> =
@@ -19,6 +31,20 @@ object MediaPerms {
 
     fun granted(ctx: Context): Boolean =
         required().all { ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED }
+}
+
+/** Status of every permission the app asks for. */
+object Perms {
+    fun media(ctx: Context): Boolean = MediaPerms.granted(ctx)
+
+    fun notifications(ctx: Context): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    fun batteryUnrestricted(ctx: Context): Boolean =
+        ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
+
+    fun allFiles(): Boolean = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
 }
 
 object MediaScan {
@@ -59,9 +85,20 @@ object MediaScan {
         ctx.contentResolver.openFileDescriptor(uri, "r")?.detachFd()
             ?: throw IllegalStateException("Cannot open $uri")
 
+    /** JPEG preview, about 320 px. Null on Android 8 (no loadThumbnail) or on failure. */
+    fun thumbnail(ctx: Context, uri: Uri): ByteArray? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        return try {
+            val bmp = ctx.contentResolver.loadThumbnail(uri, android.util.Size(320, 320), null)
+            ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
-     * System confirmation to delete originals (Android 11+ requires this for media you did not create).
-     * Below Android 11 we delete directly, which may fail for files the app does not own.
+     * System confirmation to delete originals (Android 11+ requires this for media the app did not create).
+     * Below Android 11 the app deletes directly, which may fail for files it does not own.
      */
     fun deleteRequest(ctx: Context, uris: List<Uri>): IntentSender? =
         if (Build.VERSION.SDK_INT >= 30) {
@@ -72,8 +109,8 @@ object MediaScan {
         }
 }
 
-/** Copies a decrypted file into Downloads/Tele2Drive (MediaStore; no storage permission needed on API 29+). */
-fun saveToDownloads(ctx: Context, src: java.io.File, name: String, mime: String): Uri {
+/** Copies a decrypted file into Downloads/Tele2Drive. No storage permission needed on API 29+. */
+fun saveToDownloads(ctx: Context, src: File, name: String, mime: String): Uri {
     val resolver = ctx.contentResolver
     val values = android.content.ContentValues().apply {
         put(MediaStore.Downloads.DISPLAY_NAME, name)
