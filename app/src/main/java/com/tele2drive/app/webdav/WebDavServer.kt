@@ -49,3 +49,33 @@ object WebDavController {
     /** The folder both servers share: the phone's main storage. */
     fun root(): String = Environment.getExternalStorageDirectory().canonicalPath
 }
+
+/** Runs the FTP server in the Rust core (libunftp). Settings shows [status]. */
+object FtpController {
+    /** Human-readable state, shown in Settings. */
+    val status = MutableStateFlow("Off")
+
+    @Volatile
+    var running: Boolean = false
+        private set
+
+    /** Starts FTP on [port]. Throws with the reason if it cannot start. */
+    fun start(port: Int, user: String, pass: String) {
+        NativeCore.stopFtp()
+        status.value = "Starting…"
+        val err = NativeCore.startFtp(WebDavController.root(), port, user, pass)
+        if (err.isNotEmpty()) {
+            running = false
+            status.value = err
+            throw IllegalStateException(err)
+        }
+        running = true
+        status.value = "Listening on port $port"
+    }
+
+    fun stop() {
+        NativeCore.stopFtp()
+        running = false
+        status.value = "Off"
+    }
+}
