@@ -71,7 +71,7 @@ class TelegramRepo(private val filesDir: File) {
             is TdApi.UpdateMessageSendSucceeded ->
                 pendingSends.remove(obj.oldMessageId)?.complete(obj.message.id)
             is TdApi.UpdateMessageSendFailed ->
-                pendingSends.remove(obj.oldMessageId)?.completeExceptionally(IllegalStateException(obj.errorMessage))
+                pendingSends.remove(obj.oldMessageId)?.completeExceptionally(IllegalStateException(obj.error?.message ?: "Send failed"))
             else -> Unit
         }
     }
@@ -107,23 +107,30 @@ class TelegramRepo(private val filesDir: File) {
             if (chat.title == Config.CHANNEL_TITLE && isChannel) return id
         }
         // No username set = private channel.
-        return send(TdApi.CreateNewSupergroupChat(Config.CHANNEL_TITLE, false, true, "", null, 0)).id
+        return send(TdApi.CreateNewSupergroupChat(Config.CHANNEL_TITLE, false, true, "", null, 0, false)).id
     }
 
     /** Returns (message id, bytes) of the pinned db.json, or null if none. */
+    /** Returns (message id, bytes) of db.json: the first post in the channel, or null if the channel is empty. */
     suspend fun readPinnedDb(chatId: Long): Pair<Long, ByteArray>? {
-        val chat = send(TdApi.GetChat(chatId))
-        if (chat.pinnedMessageId == 0L) return null
-        val msg = send(TdApi.GetMessage(chatId, chat.pinnedMessageId))
+        var from = 0L
+        var oldest: TdApi.Message? = null
+        while (true) {
+            val batch = send(TdApi.GetChatHistory(chatId, from, 0, 100, false)).messages ?: break
+            if (batch.isEmpty()) break
+            oldest = batch.last()
+            from = oldest.id
+        }
+        val msg = oldest ?: return null
         val doc = (msg.content as? TdApi.MessageDocument)?.document ?: return null
         val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
-        return chat.pinnedMessageId to File(file.local.path).readBytes()
+        return msg.id to File(file.local.path).readBytes()
     }
 
     /** Uploads a local file as a document and waits until Telegram confirms it. */
     suspend fun sendFile(chatId: Long, path: String): Long {
-        val content = TdApi.InputMessageDocument(TdApi.InputFileLocal(path), null, true, null)
-        val tmp = send(TdApi.SendMessage(chatId, 0, null, null, null, content))
+        val content = TdApi.InputMessageDocument(TdApi.InputDocument(TdApi.InputFileLocal(path), null, true), null)
+        val tmp = send(TdApi.SendMessage(chatId, null, null, null, null, content))
         val done = CompletableDeferred<Long>()
         pendingSends[tmp.id] = done
         return done.await()
@@ -135,7 +142,7 @@ class TelegramRepo(private val filesDir: File) {
 
     /** Replaces the content of db.json (keeps the same message, so it stays pinned). */
     suspend fun replaceDb(chatId: Long, messageId: Long, path: String) {
-        val content = TdApi.InputMessageDocument(TdApi.InputFileLocal(path), null, true, null)
+        val content = TdApi.InputMessageDocument(TdApi.InputDocument(TdApi.InputFileLocal(path), null, true), null)
         send(TdApi.EditMessageMedia(chatId, messageId, null, content))
     }
 
