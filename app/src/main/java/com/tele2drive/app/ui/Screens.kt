@@ -41,6 +41,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,6 +62,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import com.tele2drive.app.Config
+import com.tele2drive.app.DIR_MIME
 import com.tele2drive.app.ProxyCfg
 import com.tele2drive.app.Step
 import com.tele2drive.app.T2DViewModel
@@ -278,9 +280,19 @@ private fun DriveTab(s: UiState, vm: T2DViewModel, mediaGranted: Boolean, onGran
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableIntStateOf(0) }
+    var folder by rememberSaveable { mutableStateOf("") }
     val filters = listOf("All", "Photos", "Videos", "Documents")
 
-    val shown = s.archive.filter { e ->
+    // Folder view when nothing is filtered or searched; otherwise a flat list of matches.
+    val inFolder = query.isBlank() && filter == 0
+    val prefix = if (folder.isEmpty()) "" else "$folder/"
+    val under = s.archive.filter { it.name.startsWith(prefix) && it.name != folder }
+    val subFolders = under.map { it.name.removePrefix(prefix) }
+        .filter { it.contains('/') || it.isNotEmpty() && s.archive.any { e -> e.name == prefix + it && e.mime == DIR_MIME } }
+        .map { it.substringBefore('/') }
+        .distinct().sorted()
+    val filesHere = under.filter { it.mime != DIR_MIME && !it.name.removePrefix(prefix).contains('/') }
+    val shown = if (inFolder) filesHere else s.archive.filter { e ->
         (filter == 0 || kindOf(e.mime) == filter) &&
             (query.isBlank() || e.name.contains(query, ignoreCase = true))
     }
@@ -351,7 +363,7 @@ private fun DriveTab(s: UiState, vm: T2DViewModel, mediaGranted: Boolean, onGran
         }
         item { StorageCard(s.archive) }
 
-        if (shown.isEmpty()) {
+        if (shown.isEmpty() && subFolders.isEmpty()) {
             item {
                 EmptyState(
                     title = if (s.archive.isEmpty()) "Nothing archived yet" else "No matches",
@@ -359,7 +371,42 @@ private fun DriveTab(s: UiState, vm: T2DViewModel, mediaGranted: Boolean, onGran
                 )
             }
         }
+        if (inFolder) {
+            item { FolderHeader(folder) { folder = folder.substringBeforeLast('/', "") } }
+            items(subFolders) { name -> FolderRow(name) { folder = if (folder.isEmpty()) name else "$folder/$name" } }
+        }
         items(shown, key = { it.mediaId }) { e -> FileRow(e, vm, onRestore) }
+    }
+}
+
+@Composable
+private fun FolderHeader(folder: String, onUp: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (folder.isNotEmpty()) {
+            IconButton(onClick = onUp) { Icon(Icons.Filled.ArrowBack, contentDescription = "Up") }
+        }
+        Text(
+            if (folder.isEmpty()) "Root" else folder,
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun FolderRow(name: String, onOpen: () -> Unit) {
+    ElevatedCard(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                name,
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text("›", style = MaterialTheme.typography.titleLarge)
+        }
     }
 }
 

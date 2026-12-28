@@ -30,4 +30,7 @@ object FtpBridge {
     @JvmStatic fun store(name: String, path: String): String = com.tele2drive.app.T2DEngine.vm.ftpStore(name, path)
     /** Deletes [name] from the archive. Returns "" or the error message. */
     @JvmStatic fun delete(name: String): String = com.tele2drive.app.T2DEngine.vm.ftpDelete(name)
+    @JvmStatic fun rename(from: String, to: String): String = com.tele2drive.app.T2DEngine.vm.ftpRename(from, to)
+    @JvmStatic fun mkdir(path: String): String = com.tele2drive.app.T2DEngine.vm.ftpMkdir(path)
+    @JvmStatic fun rmdir(path: String): String = com.tele2drive.app.T2DEngine.vm.ftpRmdir(path)
 }

@@ -82,6 +82,7 @@ mod servers {
         name: String,
         len: u64,
         modified: SystemTime,
+        dir: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -136,13 +137,19 @@ mod servers {
             out.push(Entry {
                 name: name.to_string(),
                 len,
+                dir: parts.next() == Some("d"),
                 modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms),
             });
         }
         Ok(out)
     }
 
-    /// The T2D archive as an FTP drive: one flat folder, every backed-up file in it.
+    /// FTP path -> archive key: "" for the root, else e.g. "DCIM/Camera/nice.jpg".
+    fn ftp_key(p: &Path) -> String {
+        p.to_string_lossy().trim_matches('/').to_string()
+    }
+
+    /// The T2D archive as an FTP drive: a folder tree, each file under its original path.
     #[derive(Debug)]
     pub struct ArchiveFs;
 
@@ -151,34 +158,45 @@ mod servers {
         type Metadata = ArchiveMeta;
 
         async fn metadata<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<ArchiveMeta> {
-            let name = leaf(path.as_ref()).to_string();
-            if name.is_empty() {
+            let key = ftp_key(path.as_ref());
+            if key.is_empty() {
                 return Ok(dir_meta());
             }
-            archive_entries()
-                .await?
-                .into_iter()
-                .find(|e| e.name == name)
-                .map(|e| ArchiveMeta { dir: false, len: e.len, modified: e.modified })
-                .ok_or_else(not_found)
+            let entries = archive_entries().await?;
+            if let Some(e) = entries.iter().find(|e| e.name == key) {
+                return Ok(ArchiveMeta { dir: e.dir, len: e.len, modified: e.modified });
+            }
+            let prefix = format!("{key}/");
+            if entries.iter().any(|e| e.name.starts_with(prefix.as_str())) {
+                return Ok(dir_meta());
+            }
+            Err(not_found())
         }
 
         async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<Vec<Fileinfo<PathBuf, ArchiveMeta>>> {
-            if !leaf(path.as_ref()).is_empty() {
-                return Err(not_found());
+            let key = ftp_key(path.as_ref());
+            let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
+            let entries = archive_entries().await?;
+            let mut children: std::collections::BTreeMap<String, ArchiveMeta> = std::collections::BTreeMap::new();
+            for e in entries.iter() {
+                let Some(rest) = e.name.strip_prefix(prefix.as_str()) else { continue };
+                match rest.split_once('/') {
+                    Some((dir, _)) => {
+                        children.entry(dir.to_string()).or_insert(ArchiveMeta { dir: true, len: 0, modified: e.modified });
+                    }
+                    None => {
+                        children.insert(rest.to_string(), ArchiveMeta { dir: e.dir, len: e.len, modified: e.modified });
+                    }
+                }
             }
-            Ok(archive_entries()
-                .await?
+            Ok(children
                 .into_iter()
-                .map(|e| Fileinfo {
-                    path: PathBuf::from(&e.name),
-                    metadata: ArchiveMeta { dir: false, len: e.len, modified: e.modified },
-                })
+                .map(|(name, metadata)| Fileinfo { path: PathBuf::from(name), metadata })
                 .collect())
         }
 
         async fn get<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P, _start_pos: u64) -> SResult<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>> {
-            let name = leaf(path.as_ref()).to_string();
+            let name = ftp_key(path.as_ref());
             if name.is_empty() {
                 return Err(not_found());
             }
@@ -203,7 +221,7 @@ mod servers {
             path: P,
             _start_pos: u64,
         ) -> SResult<u64> {
-            let name = leaf(path.as_ref()).to_string();
+            let name = ftp_key(path.as_ref());
             if name.is_empty() {
                 return Err(denied("Give the file a name"));
             }
@@ -233,7 +251,7 @@ mod servers {
         }
 
         async fn del<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<()> {
-            let name = leaf(path.as_ref()).to_string();
+            let name = ftp_key(path.as_ref());
             if name.is_empty() {
                 return Err(denied("Cannot delete the archive root"));
             }
@@ -249,16 +267,51 @@ mod servers {
             }
         }
 
-        async fn mkd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, _path: P) -> SResult<()> {
-            Err(denied("The T2D archive is flat: no folders"))
+        async fn mkd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<()> {
+            let key = ftp_key(path.as_ref());
+            let res = tokio::task::spawn_blocking(move || {
+                call_str("mkdir", "(Ljava/lang/String;)Ljava/lang/String;", &[key.as_str()])
+            })
+            .await
+            .map_err(|e| berr(e.to_string()))?;
+            match res {
+                Ok(e) if e.is_empty() => Ok(()),
+                Ok(e) => Err(berr(e)),
+                Err(e) => Err(berr(e)),
+            }
         }
 
-        async fn rename<P: AsRef<Path> + Send + Debug>(&self, _user: &U, _from: P, _to: P) -> SResult<()> {
-            Err(denied("Renaming is not supported in the T2D archive"))
+        async fn rename<P: AsRef<Path> + Send + Debug>(&self, _user: &U, from: P, to: P) -> SResult<()> {
+            let from_key = ftp_key(from.as_ref());
+            let to_key = ftp_key(to.as_ref());
+            let res = tokio::task::spawn_blocking(move || {
+                call_str(
+                    "rename",
+                    "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    &[from_key.as_str(), to_key.as_str()],
+                )
+            })
+            .await
+            .map_err(|e| berr(e.to_string()))?;
+            match res {
+                Ok(e) if e.is_empty() => Ok(()),
+                Ok(e) => Err(berr(e)),
+                Err(e) => Err(berr(e)),
+            }
         }
 
-        async fn rmd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, _path: P) -> SResult<()> {
-            Err(denied("The T2D archive is flat: no folders"))
+        async fn rmd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<()> {
+            let key = ftp_key(path.as_ref());
+            let res = tokio::task::spawn_blocking(move || {
+                call_str("rmdir", "(Ljava/lang/String;)Ljava/lang/String;", &[key.as_str()])
+            })
+            .await
+            .map_err(|e| berr(e.to_string()))?;
+            match res {
+                Ok(e) if e.is_empty() => Ok(()),
+                Ok(e) => Err(berr(e)),
+                Err(e) => Err(berr(e)),
+            }
         }
 
         async fn cwd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<()> {
@@ -366,7 +419,7 @@ pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
     }
 
     fn meta_of(e: &Entry) -> DavMeta {
-        DavMeta { dir: false, len: e.len, modified: e.modified }
+        DavMeta { dir: e.dir, len: e.len, modified: e.modified }
     }
 
     struct DavEntry {
@@ -544,6 +597,38 @@ pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
                     return Ok(Box::new(DavMeta { dir: true, len: 0, modified: SystemTime::UNIX_EPOCH }) as Box<dyn DavMetaData>);
                 }
                 Err(FsError::NotFound)
+            })
+        }
+
+        fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+            Box::pin(async move {
+                let key = archive_key(path);
+                if key.is_empty() {
+                    return Err(FsError::Forbidden);
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    call_str("mkdir", "(Ljava/lang/String;)Ljava/lang/String;", &[key.as_str()])
+                })
+                .await
+                .map_err(|_| FsError::GeneralFailure)?
+                .map_err(|_| FsError::GeneralFailure)?;
+                if res.is_empty() { Ok(()) } else { Err(FsError::GeneralFailure) }
+            })
+        }
+
+        fn remove_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+            Box::pin(async move {
+                let key = archive_key(path);
+                if key.is_empty() {
+                    return Err(FsError::Forbidden);
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    call_str("rmdir", "(Ljava/lang/String;)Ljava/lang/String;", &[key.as_str()])
+                })
+                .await
+                .map_err(|_| FsError::GeneralFailure)?
+                .map_err(|_| FsError::GeneralFailure)?;
+                if res.is_empty() { Ok(()) } else { Err(FsError::GeneralFailure) }
             })
         }
 

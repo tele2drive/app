@@ -328,8 +328,14 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                     throw e
                 }
                 if (removeOriginals) {
-                    pendingDelete += item.uri
-                    if (pendingDelete.size >= 10) flushDelete()
+                    if (kindOfMime(item.mime) == 3) {
+                        // MediaStore only deletes photos and videos; other files are removed directly.
+                        // All-files access (granted at setup) makes this allowed.
+                        runCatching { File("/storage/emulated/0/${item.name}").delete() }
+                    } else {
+                        pendingDelete += item.uri
+                        if (pendingDelete.size >= 10) flushDelete()
+                    }
                 }
                 _ui.update { it.copy(done = i + 1, archive = d.entries.toList(), status = "Backed up ${item.name}") }
             }
@@ -419,26 +425,96 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun deleteEntry(e: Entry) {
         val d = db ?: return
-        val ids = (e.parts + e.thumb).filter { it != 0L }.toLongArray()
-        tg.deleteMessages(chatId, ids)
+        // Index first: if saving fails the file stays whole. If only the Telegram delete fails,
+        // the leftover messages are unused and nothing in the archive points at them (no ghosts).
         d.entries.removeAll { it.mediaId == e.mediaId }
         saveDb(d)
+        val ids = (e.parts + e.thumb).filter { it != 0L }.toLongArray()
+        runCatching { tg.deleteMessages(chatId, ids) }
         _ui.update { it.copy(archive = d.entries.toList(), status = "Deleted ${e.name}") }
+    }
+
+    /** Index entries at [path] (a file) or under [path]/ (a folder), including folder markers. */
+    private fun under(d: Db, path: String): List<Int> =
+        d.entries.indices.filter { val n = d.entries[it].name; n == path || n.startsWith("$path/") }
+
+    /** Renames or moves a file or a whole folder. Only the index changes; nothing is re-uploaded. */
+    fun ftpRename(from: String, to: String): String {
+        val d = awaitDb() ?: return "Vault is not ready"
+        val moving = under(d, from)
+        if (moving.isEmpty()) return "No such file or folder"
+        val targets = moving.map { to + d.entries[it].name.substring(from.length) }
+        val others = d.entries.indices.filter { it !in moving }.map { d.entries[it].name }.toSet()
+        if (targets.any { it in others }) return "A file with that name already exists"
+        val old = moving.map { d.entries[it] }
+        moving.forEachIndexed { k, i -> d.entries[i] = old[k].copy(name = targets[k]) }
+        return runBlocking(Dispatchers.IO) {
+            try {
+                saveDb(d)
+                _ui.update { it.copy(archive = d.entries.toList(), status = "Moved to $to") }
+                ""
+            } catch (ex: Exception) {
+                moving.forEachIndexed { k, i -> d.entries[i] = old[k] }
+                ex.message ?: "Rename failed"
+            }
+        }
+    }
+
+    /** Creates an empty folder: a marker entry with no parts. */
+    fun ftpMkdir(path: String): String {
+        val d = awaitDb() ?: return "Vault is not ready"
+        if (under(d, path).isNotEmpty()) return ""
+        d.entries.add(Entry(-System.nanoTime(), path, DIR_MIME, 0, emptyList(), System.currentTimeMillis() / 1000, 0))
+        return runBlocking(Dispatchers.IO) {
+            try {
+                saveDb(d)
+                _ui.update { it.copy(archive = d.entries.toList(), status = "Created folder $path") }
+                ""
+            } catch (ex: Exception) {
+                d.entries.removeAll { it.name == path && it.mime == DIR_MIME }
+                ex.message ?: "Create folder failed"
+            }
+        }
+    }
+
+    /** Deletes a folder and everything in it, from Telegram and the index. */
+    fun ftpRmdir(path: String): String {
+        val d = awaitDb() ?: return "Vault is not ready"
+        val victims = under(d, path).map { d.entries[it] }
+        if (victims.isEmpty()) return "No such folder"
+        return runBlocking(Dispatchers.IO) {
+            try {
+                for (e in victims) deleteEntry(e)
+                ""
+            } catch (ex: Exception) {
+                ex.message ?: "Delete failed"
+            }
+        }
     }
 
     // ---------- FTP bridge: called from the Rust FTP server on its own thread ----------
 
-    /** One line per archived file: name, size, modified seconds * 1000. Flat list, live from the index. */
+    /**
+     * FTP/WebDAV calls can arrive while Telegram is still connecting and the vault is still unlocking
+     * (e.g. right after the phone boots, with the app closed). Wait for that instead of answering empty.
+     */
+    private fun awaitDb(): Db? {
+        val until = System.currentTimeMillis() + 60_000
+        while (db == null && System.currentTimeMillis() < until) Thread.sleep(250)
+        return db
+    }
+
+    /** One line per archived file: name, size, modified seconds * 1000. Live from the index. */
     fun ftpList(): String {
-        val d = db ?: return ""
+        val d = awaitDb() ?: return ""
         return d.entries.joinToString("\n") { e ->
-            "${e.name.replace('\t', ' ').replace('\n', ' ')}\t${e.size}\t${e.date * 1000}"
+            "${e.name.replace('\t', ' ').replace('\n', ' ')}\t${e.size}\t${e.date * 1000}\t${if (e.mime == DIR_MIME) "d" else ""}"
         }
     }
 
     /** Decrypts an archived file into the FTP cache and returns its path, or "" if it is not there. */
     fun ftpFetch(name: String): String {
-        val e = db?.entries?.firstOrNull { it.name == name } ?: return ""
+        val e = awaitDb()?.entries?.firstOrNull { it.name == name } ?: return ""
         return runBlocking(Dispatchers.IO) {
             val mk = metaKey ?: return@runBlocking ""
             val out = File(ftpCache, "${e.mediaId}-${e.name.replace('/', '_')}")
@@ -544,7 +620,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- restore ----------
 
-    fun restore(entries: List<Entry>) {
+    fun restore(all: List<Entry>) {
+        val entries = all.filter { it.mime != DIR_MIME }
         if (restoreJob?.isActive == true || entries.isEmpty()) return
         restoreJob = launchSafe {
             val mk = metaKey ?: return@launchSafe
@@ -579,12 +656,26 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             }
             NativeCore.concatParts(prefix, e.parts.size, joined.path)
             NativeCore.decryptFile(key, joined.path, clear.path)
-            saveToDownloads(ctx, clear, e.name.substringAfterLast('/'), e.mime)
+            restoreToPhone(e, clear)
         } finally {
             joined.delete()
             clear.delete()
             for (i in 1..e.parts.size) File("$prefix.%03d".format(i)).delete()
         }
+    }
+
+    /** Writes a restored file back to its original path on the phone (all-files access). */
+    private fun restoreToPhone(e: Entry, src: File) {
+        val base = File("/storage/emulated/0/${e.name}")
+        base.parentFile?.mkdirs()
+        var dest = base
+        var i = 1
+        while (dest.exists()) {
+            dest = File(base.parentFile, "${base.nameWithoutExtension} (restored $i).${base.extension}".trimEnd('.'))
+            i++
+        }
+        src.copyTo(dest)
+        android.media.MediaScannerConnection.scanFile(ctx, arrayOf(dest.path), null, null)
     }
 
     // ---------- transfers ----------
@@ -733,6 +824,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
 private const val WEBDAV_PORT = 8080
 private const val UPLOAD_PARALLELISM = 4
+
+const val DIR_MIME = "inode/directory"
 
 /** 1 = photo, 2 = video, 3 = other. */
 private fun kindOfMime(mime: String): Int = when {
