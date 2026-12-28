@@ -300,7 +300,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 fn bind_check(port: u16) -> Result<TcpListener, String> {
-    TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Failed to bind port {port}: {e}"))
+    TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Failed to bind port {port}: {e}"))
 }
 
 /// Starts WebDAV on `port`. Returns an error message if the port cannot be bound.
@@ -671,7 +671,7 @@ pub fn start_ftp(port: u16, user: &str, pass: &str) -> Result<(), String> {
             .build();
             let Ok(server) = server else { return };
             tokio::select! {
-                _ = server.listen(format!("0.0.0.0:{port}")) => {}
+                _ = server.listen(format!("127.0.0.1:{port}")) => {}
                 _ = stop_rx => {}
             }
         });

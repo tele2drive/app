@@ -592,7 +592,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Copies the saved server settings into the UI state. */
     private fun refreshServerUi() {
-        val host = WebDavController.lanAddress() ?: "phone-ip"
+        val host = "127.0.0.1" // servers listen on loopback only
         val wPort = prefs.getString("webdav_port", "8080").toIntOrNull() ?: 8080
         val fPort = prefs.getString("ftp_port", "2121").toIntOrNull() ?: 2121
         _ui.update {
