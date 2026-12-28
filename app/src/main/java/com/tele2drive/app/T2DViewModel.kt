@@ -145,6 +145,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     fun submitPhone(phone: String) {
         prefs.savePhone(phone)
+        _ui.update { it.copy(error = "Sending code…") }
         tg.submitPhone(phone)
     }
 

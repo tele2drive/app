@@ -4,6 +4,7 @@ import android.os.Build
 import com.tele2drive.app.Config
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -54,7 +55,10 @@ class TelegramRepo(private val filesDir: File) {
 
     // ---------- login ----------
 
-    fun submitPhone(phone: String) = io { send(TdApi.SetAuthenticationPhoneNumber(phone, null)) }
+    fun submitPhone(phone: String) = io {
+        // Telegram normally answers in a second or two. If it does not, say so instead of hanging.
+        withTimeout(20_000) { send(TdApi.SetAuthenticationPhoneNumber(phone, null)) }
+    }
     fun submitCode(code: String) = io { send(TdApi.CheckAuthenticationCode(code)) }
     fun submitPassword(pw: String) = io { send(TdApi.CheckAuthenticationPassword(pw)) }
 
