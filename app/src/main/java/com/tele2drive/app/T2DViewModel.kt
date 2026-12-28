@@ -19,6 +19,7 @@ import com.tele2drive.app.webdav.WebDavController
 import com.tele2drive.app.webdav.FtpController
 import com.tele2drive.app.webdav.WebDavService
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
@@ -265,10 +266,27 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     private var stopRequested = false
 
+    /** Telegram message ids sent for the file in progress, so a hard stop can wipe them. */
+    private val inFlight = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+
     /** Finishes the file in progress, then stops. Nothing is cut off mid-upload. */
     fun requestStopBackup() {
         stopRequested = true
         _ui.update { it.copy(stopping = true, status = "Stopping after the current file…") }
+    }
+
+    /** Hold: stop now, cancel the file in progress and delete its parts from Telegram. */
+    fun requestHardStop() {
+        stopRequested = true
+        val job = backupJob
+        _ui.update { it.copy(stopping = true, status = "Stopping now…") }
+        launchSafe {
+            job?.cancelAndJoin()
+            val ids = inFlight.toList().toLongArray()
+            inFlight.clear()
+            if (ids.isNotEmpty()) tg.deleteMessages(chatId, ids)
+            _ui.update { it.copy(running = false, stopping = false, status = "Stopped. The file in progress was removed from Telegram.") }
+        }
     }
 
     fun startBackup() {
@@ -287,7 +305,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 item.id !in already && when (kindOfMime(item.mime)) {
                     1 -> st.backupPhotos
                     2 -> st.backupVideos
-                    else -> false
+                    else -> true // any other file is always backed up
                 }
             }
             _ui.update {
@@ -297,11 +315,13 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             for ((i, item) in todo.withIndex()) {
                 if (stopRequested) break
                 val tid = addTransfer(item.name, upload = true)
+                inFlight.clear()
                 try {
                     val parts = backupOne(item, mk, tid)
                     val thumb = runCatching { previewFor(item.uri, mk) }.getOrDefault(0L)
                     d.entries.add(Entry(item.id, item.name, item.mime, item.size, parts, item.date, thumb))
                     saveDb(d)
+                    inFlight.clear()
                     finishTransfer(tid)
                 } catch (e: Exception) {
                     finishTransfer(tid, e.message ?: "Upload failed")
@@ -369,7 +389,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                             val named = File(work, randomName())
                             if (!part.renameTo(named)) throw IllegalStateException("Cannot prepare part $i")
                             try {
-                                tg.sendFile(chatId, named.path)
+                                tg.sendFile(chatId, named.path).also { inFlight += it }
                             } finally {
                                 named.delete()
                             }
@@ -388,7 +408,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         val enc = Crypto.encryptBytes(work, key, bytes)
         val f = File(work, randomName()).apply { writeBytes(enc) }
         return try {
-            tg.sendFile(chatId, f.path)
+            tg.sendFile(chatId, f.path).also { inFlight += it }
         } finally {
             f.delete()
         }
@@ -421,7 +441,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         val e = db?.entries?.firstOrNull { it.name == name } ?: return ""
         return runBlocking(Dispatchers.IO) {
             val mk = metaKey ?: return@runBlocking ""
-            val out = File(ftpCache, "${e.mediaId}-${e.name}")
+            val out = File(ftpCache, "${e.mediaId}-${e.name.replace('/', '_')}")
             if (!out.exists()) {
                 val tmp = File(work, randomName())
                 fetchEntryTo(e, mk, tmp)
@@ -559,7 +579,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             }
             NativeCore.concatParts(prefix, e.parts.size, joined.path)
             NativeCore.decryptFile(key, joined.path, clear.path)
-            saveToDownloads(ctx, clear, e.name, e.mime)
+            saveToDownloads(ctx, clear, e.name.substringAfterLast('/'), e.mime)
         } finally {
             joined.delete()
             clear.delete()

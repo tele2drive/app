@@ -470,14 +470,24 @@ pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
         BRIDGE.get().map(|b| b.scratch.clone()).ok_or(FsError::GeneralFailure)
     }
 
-    /// The T2D archive as a WebDAV folder: flat, one file per archived item.
+    /// Archive key of a WebDAV path: "" for the T2D folder, else e.g. "DCIM/Camera/nice.jpg".
+    fn archive_key(path: &DavPath) -> String {
+        let p = path.as_pathbuf().to_string_lossy().into_owned();
+        let p = p.trim_matches('/');
+        p.strip_prefix("T2D").unwrap_or(p).trim_matches('/').to_string()
+    }
+
+    /// The T2D archive as a WebDAV tree: each archived file keeps its original path.
     #[derive(Debug, Clone, Copy)]
     pub struct ArchiveDav;
 
     impl DavFileSystem for ArchiveDav {
         fn open<'a>(&'a self, path: &'a DavPath, options: OpenOptions) -> FsFuture<'a, Box<dyn DavFile>> {
             Box::pin(async move {
-                let name = path.file_name().ok_or(FsError::Forbidden)?.to_string();
+                let name = archive_key(path);
+                if name.is_empty() {
+                    return Err(FsError::Forbidden);
+                }
                 if options.write || options.create || options.create_new || options.truncate || options.append {
                     let tmp = scratch_path()?.join(format!("dav-up-{}", rand::random::<u64>()));
                     let file = tokio::fs::File::create(&tmp).await.map_err(|_| FsError::GeneralFailure)?;
@@ -492,13 +502,27 @@ pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
 
         fn read_dir<'a>(&'a self, path: &'a DavPath, _meta: ReadDirMeta) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
             Box::pin(async move {
-                if path.file_name().is_some() {
-                    return Err(FsError::NotFound);
-                }
+                let key = archive_key(path);
+                let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
                 let entries = archive_entries().await.map_err(|_| FsError::GeneralFailure)?;
-                let items: Vec<FsResult<Box<dyn DavDirEntry>>> = entries
-                    .iter()
-                    .map(|e| Ok(Box::new(DavEntry { name: e.name.clone(), meta: meta_of(e) }) as Box<dyn DavDirEntry>))
+                // Direct children only: files, and the folders that contain deeper files.
+                let mut children: std::collections::BTreeMap<String, DavMeta> = std::collections::BTreeMap::new();
+                for e in entries.iter() {
+                    let Some(rest) = e.name.strip_prefix(prefix.as_str()) else { continue };
+                    match rest.split_once('/') {
+                        Some((dir, _)) => {
+                            children
+                                .entry(dir.to_string())
+                                .or_insert(DavMeta { dir: true, len: 0, modified: e.modified });
+                        }
+                        None => {
+                            children.insert(rest.to_string(), meta_of(e));
+                        }
+                    }
+                }
+                let items: Vec<FsResult<Box<dyn DavDirEntry>>> = children
+                    .into_iter()
+                    .map(|(name, meta)| Ok(Box::new(DavEntry { name, meta }) as Box<dyn DavDirEntry>))
                     .collect();
                 let s: FsStream<Box<dyn DavDirEntry>> = Box::pin(stream::iter(items));
                 Ok(s)
@@ -507,15 +531,19 @@ pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
 
         fn metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
             Box::pin(async move {
-                match path.file_name() {
-                    None => Ok(Box::new(DavMeta { dir: true, len: 0, modified: SystemTime::UNIX_EPOCH }) as Box<dyn DavMetaData>),
-                    Some(name) => {
-                        let name = name.to_string();
-                        let entries = archive_entries().await.map_err(|_| FsError::GeneralFailure)?;
-                        let found = entries.iter().find(|e| e.name == name).ok_or(FsError::NotFound)?;
-                        Ok(Box::new(meta_of(found)) as Box<dyn DavMetaData>)
-                    }
+                let key = archive_key(path);
+                if key.is_empty() {
+                    return Ok(Box::new(DavMeta { dir: true, len: 0, modified: SystemTime::UNIX_EPOCH }) as Box<dyn DavMetaData>);
                 }
+                let entries = archive_entries().await.map_err(|_| FsError::GeneralFailure)?;
+                if let Some(found) = entries.iter().find(|e| e.name == key) {
+                    return Ok(Box::new(meta_of(found)) as Box<dyn DavMetaData>);
+                }
+                let prefix = format!("{key}/");
+                if entries.iter().any(|e| e.name.starts_with(prefix.as_str())) {
+                    return Ok(Box::new(DavMeta { dir: true, len: 0, modified: SystemTime::UNIX_EPOCH }) as Box<dyn DavMetaData>);
+                }
+                Err(FsError::NotFound)
             })
         }
 
@@ -525,7 +553,10 @@ pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
 
         fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
             Box::pin(async move {
-                let name = path.file_name().ok_or(FsError::Forbidden)?.to_string();
+                let name = archive_key(path);
+                if name.is_empty() {
+                    return Err(FsError::Forbidden);
+                }
                 let res = tokio::task::spawn_blocking(move || {
                     call_str("delete", "(Ljava/lang/String;)Ljava/lang/String;", &[name.as_str()])
                 })

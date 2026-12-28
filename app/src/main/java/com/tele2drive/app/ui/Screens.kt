@@ -14,6 +14,8 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -296,8 +299,20 @@ private fun DriveTab(s: UiState, vm: T2DViewModel, mediaGranted: Boolean, onGran
         }
         if (s.running) {
             item {
-                OutlinedButton(onClick = { vm.requestStopBackup() }, enabled = !s.stopping, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (s.stopping) "Stopping after current file…" else "Stop after current file")
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(20.dp))
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { vm.requestStopBackup() },
+                                onLongPress = { vm.requestHardStop() },
+                            )
+                        }
+                        .padding(vertical = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(if (s.stopping) "Stopping… (hold to stop now)" else "Stop after current file (hold to stop now)")
                 }
             }
         }

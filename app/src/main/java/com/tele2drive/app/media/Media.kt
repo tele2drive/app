@@ -48,7 +48,10 @@ object Perms {
 }
 
 object MediaScan {
-    /** All photos and videos on the device, oldest first. */
+    /**
+     * Every file in shared storage, oldest first. `name` is the original path below
+     * /storage/emulated/0/, e.g. "DCIM/Camera/nice.jpg".
+     */
     fun list(ctx: Context): List<MediaItem> {
         val base = MediaStore.Files.getContentUri("external")
         val proj = arrayOf(
@@ -57,20 +60,20 @@ object MediaScan {
             MediaStore.Files.FileColumns.SIZE,
             MediaStore.Files.FileColumns.MIME_TYPE,
             MediaStore.Files.FileColumns.DATE_ADDED,
-        )
-        val sel = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?,?)"
-        val args = arrayOf(
-            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
+            MediaStore.Files.FileColumns.DATA,
         )
         val out = mutableListOf<MediaItem>()
-        ctx.contentResolver.query(base, proj, sel, args, "${MediaStore.Files.FileColumns._ID} ASC")?.use { c ->
+        ctx.contentResolver.query(base, proj, null, null, "${MediaStore.Files.FileColumns._ID} ASC")?.use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
+                val data = c.getString(5) ?: continue
+                if (data.contains("/Android/data/") || data.contains("/Android/obb/")) continue
+                val path = data.substringAfter("/storage/emulated/0/", missingDelimiterValue = "")
+                if (path.isEmpty()) continue
                 out += MediaItem(
                     id = id,
                     uri = ContentUris.withAppendedId(base, id),
-                    name = c.getString(1) ?: "file_$id",
+                    name = path,
                     mime = c.getString(3) ?: "",
                     size = c.getLong(2),
                     date = c.getLong(4),
