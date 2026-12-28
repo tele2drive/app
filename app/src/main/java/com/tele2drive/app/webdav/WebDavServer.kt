@@ -1,6 +1,9 @@
 package com.tele2drive.app.webdav
 
 import android.os.Environment
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.net.InetSocketAddress
+import java.net.Socket
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoHTTPD.IHTTPSession
 import fi.iki.elonen.NanoHTTPD.Response
@@ -184,16 +187,37 @@ class WebDavServer(port: Int, private val user: String, private val pass: String
 object WebDavController {
     private var server: WebDavServer? = null
 
+    /** Human-readable state, shown in Settings. */
+    val status = MutableStateFlow("Off")
+
     val running: Boolean get() = server != null
 
+    /** Starts the server and checks that 127.0.0.1:port really answers. Throws if it does not start. */
     fun start(port: Int, user: String, pass: String) {
         stop()
-        server = WebDavServer(port, user, pass).also { it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false) }
+        status.value = "Starting…"
+        val s = WebDavServer(port, user, pass)
+        try {
+            s.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+        } catch (e: Exception) {
+            status.value = "Failed to bind port $port: ${e.message ?: e.javaClass.simpleName}"
+            throw e
+        }
+        server = s
+        status.value = if (answersLoopback(port)) "Listening on port $port" else "Started, but port $port does not answer"
+    }
+
+    private fun answersLoopback(port: Int): Boolean = try {
+        Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 2000) }
+        true
+    } catch (_: Exception) {
+        false
     }
 
     fun stop() {
         server?.stop()
         server = null
+        status.value = "Off"
     }
 
     /** The phone's Wi-Fi/LAN IPv4 address, for the address shown in Settings. */

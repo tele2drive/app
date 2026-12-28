@@ -387,6 +387,7 @@ private fun StorageCard(list: List<Entry>) {
 @Composable
 private fun FileRow(e: Entry, vm: T2DViewModel, onRestore: (Entry) -> Unit) {
     var menu by remember { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf(false) }
     val cs = MaterialTheme.colorScheme
     val (tileColor, tileText) = when (kindOf(e.mime)) {
         1 -> cs.primaryContainer to "PHOTO"
@@ -410,7 +411,20 @@ private fun FileRow(e: Entry, vm: T2DViewModel, onRestore: (Entry) -> Unit) {
                     text = { Text("Restore to Downloads") },
                     onClick = { menu = false; onRestore(e) },
                 )
+                DropdownMenuItem(
+                    text = { Text("Delete from archive") },
+                    onClick = { menu = false; confirm = true },
+                )
             }
+        }
+        if (confirm) {
+            AlertDialog(
+                onDismissRequest = { confirm = false },
+                title = { Text("Delete from archive?") },
+                text = { Text("${e.name} will be removed from Telegram. This cannot be undone.") },
+                confirmButton = { Button(onClick = { confirm = false; vm.deleteFromArchive(e) }) { Text("Delete") } },
+                dismissButton = { OutlinedButton(onClick = { confirm = false }) { Text("Cancel") } },
+            )
         }
     }
 }
@@ -562,6 +576,7 @@ private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
             SwitchRow("Share files over WebDAV", "Lets file managers on your Wi-Fi browse, upload and delete files. Login required.", s.webdavOn) { vm.setWebDav(it) }
         }
         if (s.webdavOn) {
+            item { SettingRow("Status", s.webdavStatus) }
             item { SettingRow("Address", s.webdavAddress) }
             item { SettingRow("Username", s.webdavUser) }
             item { SettingRow("Password", s.webdavPass) }

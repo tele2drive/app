@@ -155,6 +155,11 @@ class TelegramRepo(private val filesDir: File) {
         throw IllegalStateException("Proxy saved, but not applied yet (TDLib proxy call not verified).")
     }
 
+    /** Deletes messages from the channel for everyone. */
+    suspend fun deleteMessages(chatId: Long, ids: LongArray) {
+        if (ids.isNotEmpty()) send(TdApi.DeleteMessages(chatId, ids, true))
+    }
+
     /** Uploads a local file as a document and waits until Telegram confirms it. */
     suspend fun sendFile(chatId: Long, path: String): Long {
         val content = TdApi.InputMessageDocument(TdApi.InputDocument(TdApi.InputFileLocal(path), null, true), null)

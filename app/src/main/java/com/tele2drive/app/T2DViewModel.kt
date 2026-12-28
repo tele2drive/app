@@ -15,6 +15,7 @@ import com.tele2drive.app.media.MediaPerms
 import com.tele2drive.app.media.MediaScan
 import com.tele2drive.app.media.Perms
 import android.content.Intent
+import com.tele2drive.app.vault.SecureStore
 import com.tele2drive.app.webdav.WebDavController
 import com.tele2drive.app.webdav.WebDavService
 import kotlinx.coroutines.async
@@ -81,6 +82,7 @@ data class UiState(
     val webdavAddress: String = "",
     val proxy: ProxyCfg = ProxyCfg(),
     val stopping: Boolean = false,
+    val webdavStatus: String = "Off",
 )
 
 class T2DViewModel(app: Application) : AndroidViewModel(app) {
@@ -116,6 +118,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         if (prefs.getBool("webdav_on", false)) startWebDav()
         viewModelScope.launch { tg.auth.collect { onAuth(it) } }
         viewModelScope.launch { tg.errors.collect { post(it) } }
+        viewModelScope.launch { WebDavController.status.collect { st -> _ui.update { it.copy(webdavStatus = st) } } }
     }
 
     // ---------- login ----------
@@ -151,6 +154,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             val hint = Db.header(p.second).hint
             _ui.update { it.copy(step = Step.Unlock, status = "", hint = hint) }
+            SecureStore.load(prefs)?.let { unlock(it) } // remembered password: unlock automatically
         }
     }
 
@@ -170,6 +174,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 pinned = msgId to f.readBytes()
                 metaKey = mk
                 db = d
+                SecureStore.save(prefs, pw)
                 goTo(Step.Permissions, "")
             }
         }
@@ -185,6 +190,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         val mk = Crypto.metaKey(pw, h.salt)
         db = Db.decode(work, mk, p.second)
         metaKey = mk
+        SecureStore.save(prefs, pw)
         goTo(Step.Permissions, "")
     }
 
@@ -361,6 +367,16 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         } finally {
             f.delete()
         }
+    }
+
+    /** Removes one file from Telegram (its parts and preview), then from the index. */
+    fun deleteFromArchive(e: Entry) = launchSafe {
+        val d = db ?: return@launchSafe
+        val ids = (e.parts + e.thumb).filter { it != 0L }.toLongArray()
+        tg.deleteMessages(chatId, ids)
+        d.entries.removeAll { it.mediaId == e.mediaId }
+        saveDb(d)
+        _ui.update { it.copy(archive = d.entries.toList(), status = "Deleted ${e.name}") }
     }
 
     /** Decrypted preview file for the Drive list. Cached. Null if the item has no preview. */
