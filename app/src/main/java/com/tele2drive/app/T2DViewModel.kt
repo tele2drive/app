@@ -250,6 +250,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 val f = File(work, "db.json").apply { writeBytes(d.encode(work, mk)) }
                 val msgId = tg.sendFile(chatId, f.path)
                 tg.pin(chatId, msgId)
+                File(ctx.filesDir, "db_message_id_${if (botMode) "bot" else "user"}").writeText(msgId.toString())
                 pinned = msgId to f.readBytes()
                 metaKey = mk
                 db = d

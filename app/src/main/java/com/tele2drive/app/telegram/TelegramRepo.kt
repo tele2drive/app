@@ -191,10 +191,10 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
      */
     suspend fun readPinnedDb(chatId: Long): Pair<Long, ByteArray>? {
         if (slot == "bot") {
-            // Bots cannot read chat history: use the channel's pinned message instead.
-            val pinnedId = send(TdApi.GetChat(chatId)).pinnedMessageId
-            if (pinnedId == 0L) return null
-            val msg = runCatching { send(TdApi.GetMessage(chatId, pinnedId)) }.getOrNull() ?: return null
+            // Bots cannot read chat history: only the saved db.json message id is used (written at setup).
+            val id = File(filesDir, "db_message_id_$slot").takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
+                ?: return null
+            val msg = runCatching { send(TdApi.GetMessage(chatId, id)) }.getOrNull() ?: return null
             val doc = (msg.content as? TdApi.MessageDocument)?.document ?: return null
             if (doc.fileName != "db.json") return null
             val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
