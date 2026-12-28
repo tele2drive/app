@@ -194,9 +194,6 @@ private fun PermissionsScreen(onContinue: () -> Unit) {
     PermRow("Unrestricted battery", "Stops Android from pausing backups in the background.", p.state.battery) {
         openBatterySettings(ctx)
     }
-    PermRow("All files access", "Needed by the WebDAV file server to reach your files.", p.state.allFiles) {
-        openAllFilesSettings(ctx)
-    }
     PrimaryButton("Continue", enabled = p.state.media, onClick = onContinue)
 }
 
@@ -552,8 +549,6 @@ private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
         item { SwitchRow("Back up all photos", "Runs on Back up", s.backupPhotos) { vm.setBackupPhotos(it) } }
         item { SwitchRow("Back up all videos", "Runs on Back up", s.backupVideos) { vm.setBackupVideos(it) } }
         item { SwitchRow("Remove originals after upload", "Asks for confirmation when you turn it on", s.removeOriginals) { vm.setRemoveOriginals(it) } }
-        item { SectionTitle("Files") }
-        item { PermRow("All files access", "Needed by WebDAV and FTP to reach your files", perms.allFiles) { openAllFilesSettings(ctx) } }
         item { SectionTitle("WebDAV") }
         item {
             ServerEditor(

@@ -13,9 +13,21 @@ object NativeCore {
     @JvmStatic external fun concatParts(prefix: String, count: Int, output: String)
 
     /** Starts WebDAV over [root]. Returns "" on success, otherwise the error (for example, the port is taken). */
-    @JvmStatic external fun startWebDav(root: String, port: Int, user: String, pass: String): String
+    @JvmStatic external fun startWebDav(scratch: String, port: Int, user: String, pass: String): String
     @JvmStatic external fun stopWebDav()
     /** Starts FTP (passive mode) over [root]. Returns "" on success, otherwise the error. */
-    @JvmStatic external fun startFtp(root: String, port: Int, user: String, pass: String): String
+    @JvmStatic external fun startFtp(scratch: String, port: Int, user: String, pass: String): String
     @JvmStatic external fun stopFtp()
+}
+
+/** Called from the Rust FTP server (core/main.rs) on its own thread. Keep these names. */
+object FtpBridge {
+    /** One line per archived file: name, size, modified seconds * 1000. */
+    @JvmStatic fun list(): String = com.tele2drive.app.T2DEngine.vm.ftpList()
+    /** Decrypts an archived file into a cache file and returns its path ("" if missing). */
+    @JvmStatic fun fetch(name: String): String = com.tele2drive.app.T2DEngine.vm.ftpFetch(name)
+    /** Encrypts [path] and backs it up as [name]. Returns "" or the error message. */
+    @JvmStatic fun store(name: String, path: String): String = com.tele2drive.app.T2DEngine.vm.ftpStore(name, path)
+    /** Deletes [name] from the archive. Returns "" or the error message. */
+    @JvmStatic fun delete(name: String): String = com.tele2drive.app.T2DEngine.vm.ftpDelete(name)
 }

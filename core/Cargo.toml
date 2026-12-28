@@ -16,13 +16,14 @@ rand = "0.8"
 dav-server = { version = "0.12", default-features = false, features = ["localfs"] }
 libunftp = { version = "0.27", default-features = false, features = ["ring"] }
 unftp-core = "0.1"
-unftp-sbe-fs = "0.4"
 async-trait = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "io-util", "fs"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
 base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
 
 [profile.release]
 opt-level = 3

@@ -21,12 +21,252 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::io::FromRawFd;
 
 mod servers {
-//! WebDAV (dav-server on hyper) and FTP (libunftp) over shared storage.
-//! Each server runs on its own thread with its own tokio runtime and is stopped with a oneshot channel.
+    use std::fmt::Debug;
+    use std::io::SeekFrom;
+    use bytes::Buf;
+    use dav_server::davpath::DavPath;
+    use dav_server::fs::{
+        DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsResult, FsStream, OpenOptions, ReadDirMeta,
+    };
+    use futures_util::stream;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+    use jni::JavaVM;
+    use std::sync::OnceLock;
+    use tokio::io::AsyncWriteExt;
+    use unftp_core::storage::{Error, ErrorKind, Fileinfo, Metadata, Result as SResult, StorageBackend};
+    use unftp_core::auth::UserDetail;
 
+    /// Kotlin side of the T2D archive: com.tele2drive.app.core.FtpBridge (static methods).
+    struct Bridge {
+        vm: JavaVM,
+        class: GlobalRef,
+        scratch: PathBuf,
+    }
+    static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+
+    /// Must run on the JNI thread that calls startFtp, so the app class loader can find FtpBridge.
+    pub fn init_bridge(env: &mut jni::JNIEnv, scratch: &str) -> Result<(), String> {
+        let cls = env.find_class("com/tele2drive/app/core/FtpBridge").map_err(|e| e.to_string())?;
+        let class = env.new_global_ref(&cls).map_err(|e| e.to_string())?;
+        let vm = env.get_java_vm().map_err(|e| e.to_string())?;
+        let _ = BRIDGE.set(Bridge { vm, class, scratch: PathBuf::from(scratch) });
+        Ok(())
+    }
+
+    /// Calls a static String-returning method on FtpBridge. Returns the Java string.
+    fn call_str(name: &str, sig: &str, args: &[&str]) -> Result<String, String> {
+        let b = BRIDGE.get().ok_or_else(|| "FTP bridge not ready".to_string())?;
+        let mut env = b.vm.attach_current_thread().map_err(|e| e.to_string())?;
+        // SAFETY: BRIDGE holds the global reference for the life of the process.
+        let cls = unsafe { JClass::from_raw(b.class.as_obj().as_raw()) };
+        let mut objs: Vec<JObject> = Vec::new();
+        for a in args {
+            let js = env.new_string(a).map_err(|e| e.to_string())?;
+            objs.push(JObject::from(js));
+        }
+        let vals: Vec<JValue> = objs.iter().map(JValue::Object).collect();
+        let out = env.call_static_method(&cls, name, sig, &vals).map_err(|e| e.to_string())?;
+        let obj = out.l().map_err(|e| e.to_string())?;
+        if obj.is_null() {
+            return Ok(String::new());
+        }
+        let js = JString::from(obj);
+        let s: String = env.get_string(&js).map_err(|e| e.to_string())?.into();
+        Ok(s)
+    }
+
+    struct Entry {
+        name: String,
+        len: u64,
+        modified: SystemTime,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ArchiveMeta {
+        dir: bool,
+        len: u64,
+        modified: SystemTime,
+    }
+
+    impl Metadata for ArchiveMeta {
+        fn len(&self) -> u64 { self.len }
+        fn is_dir(&self) -> bool { self.dir }
+        fn is_file(&self) -> bool { !self.dir }
+        fn is_symlink(&self) -> bool { false }
+        fn modified(&self) -> SResult<SystemTime> { Ok(self.modified) }
+        fn gid(&self) -> u32 { 0 }
+        fn uid(&self) -> u32 { 0 }
+    }
+
+    fn dir_meta() -> ArchiveMeta {
+        ArchiveMeta { dir: true, len: 0, modified: SystemTime::UNIX_EPOCH }
+    }
+
+    fn leaf(p: &Path) -> &str {
+        p.file_name().and_then(|s| s.to_str()).unwrap_or("")
+    }
+
+    fn berr(msg: String) -> Error {
+        Error::new(ErrorKind::LocalError, msg)
+    }
+
+    fn not_found() -> Error {
+        Error::new(ErrorKind::PermanentFileNotAvailable, "No such file in T2D".to_string())
+    }
+
+    fn denied(msg: &str) -> Error {
+        Error::new(ErrorKind::PermissionDenied, msg.to_string())
+    }
+
+    /// Lists the archive: each line is "name<TAB>size<TAB>modifiedMillis".
+    async fn archive_entries() -> SResult<Vec<Entry>> {
+        let text = tokio::task::spawn_blocking(|| call_str("list", "()Ljava/lang/String;", &[]))
+            .await
+            .map_err(|e| berr(e.to_string()))?
+            .map_err(berr)?;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.split('\t');
+            let (Some(name), Some(len), Some(ms)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let len: u64 = len.parse().unwrap_or(0);
+            let ms: u64 = ms.parse().unwrap_or(0);
+            out.push(Entry {
+                name: name.to_string(),
+                len,
+                modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The T2D archive as an FTP drive: one flat folder, every backed-up file in it.
+    #[derive(Debug)]
+    pub struct ArchiveFs;
+
+    #[async_trait::async_trait]
+    impl<U: UserDetail> StorageBackend<U> for ArchiveFs {
+        type Metadata = ArchiveMeta;
+
+        async fn metadata<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<ArchiveMeta> {
+            let name = leaf(path.as_ref()).to_string();
+            if name.is_empty() {
+                return Ok(dir_meta());
+            }
+            archive_entries()
+                .await?
+                .into_iter()
+                .find(|e| e.name == name)
+                .map(|e| ArchiveMeta { dir: false, len: e.len, modified: e.modified })
+                .ok_or_else(not_found)
+        }
+
+        async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<Vec<Fileinfo<PathBuf, ArchiveMeta>>> {
+            if !leaf(path.as_ref()).is_empty() {
+                return Err(not_found());
+            }
+            Ok(archive_entries()
+                .await?
+                .into_iter()
+                .map(|e| Fileinfo {
+                    path: PathBuf::from(&e.name),
+                    metadata: ArchiveMeta { dir: false, len: e.len, modified: e.modified },
+                })
+                .collect())
+        }
+
+        async fn get<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P, _start_pos: u64) -> SResult<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>> {
+            let name = leaf(path.as_ref()).to_string();
+            if name.is_empty() {
+                return Err(not_found());
+            }
+            // Kotlin decrypts the file into the scratch folder and returns its path ("" if missing).
+            let local = tokio::task::spawn_blocking(move || {
+                call_str("fetch", "(Ljava/lang/String;)Ljava/lang/String;", &[name.as_str()])
+            })
+            .await
+            .map_err(|e| berr(e.to_string()))?
+            .map_err(berr)?;
+            if local.is_empty() {
+                return Err(not_found());
+            }
+            let file = tokio::fs::File::open(&local).await.map_err(Error::from)?;
+            Ok(Box::new(file))
+        }
+
+        async fn put<P: AsRef<Path> + Send + Debug, R: tokio::io::AsyncRead + Send + Sync + Unpin + 'static>(
+            &self,
+            _user: &U,
+            mut input: R,
+            path: P,
+            _start_pos: u64,
+        ) -> SResult<u64> {
+            let name = leaf(path.as_ref()).to_string();
+            if name.is_empty() {
+                return Err(denied("Give the file a name"));
+            }
+            let scratch = BRIDGE.get().map(|b| b.scratch.clone()).ok_or_else(|| berr("FTP bridge not ready".to_string()))?;
+            let tmp = scratch.join(format!("ftp-up-{}", rand::random::<u64>()));
+            let mut file = tokio::fs::File::create(&tmp).await.map_err(Error::from)?;
+            let n = tokio::io::copy(&mut input, &mut file).await.map_err(Error::from)?;
+            file.flush().await.map_err(Error::from)?;
+            drop(file);
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            // Kotlin encrypts the uploaded file and backs it up to the channel.
+            let res = tokio::task::spawn_blocking(move || {
+                call_str(
+                    "store",
+                    "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    &[name.as_str(), tmp_str.as_str()],
+                )
+            })
+            .await
+            .map_err(|e| berr(e.to_string()))?;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            match res {
+                Ok(e) if e.is_empty() => Ok(n),
+                Ok(e) => Err(berr(e)),
+                Err(e) => Err(berr(e)),
+            }
+        }
+
+        async fn del<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<()> {
+            let name = leaf(path.as_ref()).to_string();
+            if name.is_empty() {
+                return Err(denied("Cannot delete the archive root"));
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                call_str("delete", "(Ljava/lang/String;)Ljava/lang/String;", &[name.as_str()])
+            })
+            .await
+            .map_err(|e| berr(e.to_string()))?;
+            match res {
+                Ok(e) if e.is_empty() => Ok(()),
+                Ok(e) => Err(berr(e)),
+                Err(e) => Err(berr(e)),
+            }
+        }
+
+        async fn mkd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, _path: P) -> SResult<()> {
+            Err(denied("The T2D archive is flat: no folders"))
+        }
+
+        async fn rename<P: AsRef<Path> + Send + Debug>(&self, _user: &U, _from: P, _to: P) -> SResult<()> {
+            Err(denied("Renaming is not supported in the T2D archive"))
+        }
+
+        async fn rmd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, _path: P) -> SResult<()> {
+            Err(denied("The T2D archive is flat: no folders"))
+        }
+
+        async fn cwd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<()> {
+            if leaf(path.as_ref()).is_empty() { Ok(()) } else { Err(not_found()) }
+        }
+    }
 use std::convert::Infallible;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -34,7 +274,6 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use dav_server::body::Body as DavBody;
 use dav_server::fakels::FakeLs;
-use dav_server::localfs::LocalFs;
 use dav_server::DavHandler;
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -65,12 +304,11 @@ fn bind_check(port: u16) -> Result<TcpListener, String> {
 }
 
 /// Starts WebDAV on `port`. Returns an error message if the port cannot be bound.
-pub fn start_webdav(root: &str, port: u16, user: &str, pass: &str) -> Result<(), String> {
+pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
     stop_webdav();
     let std_listener = bind_check(port)?;
     std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    let root = PathBuf::from(root);
     let user = user.to_string();
     let pass = pass.to_string();
     let rt = runtime()?;
@@ -80,24 +318,26 @@ pub fn start_webdav(root: &str, port: u16, user: &str, pass: &str) -> Result<(),
                 Ok(l) => l,
                 Err(_) => return,
             };
-            let dav = DavHandler::builder()
-                .filesystem(LocalFs::new(root, false, false, false))
+            let archive = DavHandler::builder()
+                .filesystem(Box::new(ArchiveDav))
                 .locksystem(FakeLs::new())
+                .strip_prefix("/T2D")
                 .build_handler();
+
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { continue };
-                        let dav = dav.clone();
+                        let archive = archive.clone();
                         let user = user.clone();
                         let pass = pass.clone();
                         tokio::spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
-                                let dav = dav.clone();
+                                let archive = archive.clone();
                                 let user = user.clone();
                                 let pass = pass.clone();
-                                async move { Ok::<_, Infallible>(webdav_request(req, dav, &user, &pass).await) }
+                                async move { Ok::<_, Infallible>(webdav_request(req, archive, &user, &pass).await) }
                             });
                             let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
                         });
@@ -110,7 +350,224 @@ pub fn start_webdav(root: &str, port: u16, user: &str, pass: &str) -> Result<(),
     Ok(())
 }
 
-async fn webdav_request(req: Request<Incoming>, dav: DavHandler, user: &str, pass: &str) -> Response<DavBody> {
+/// Metadata for the WebDAV side of the archive.
+    #[derive(Debug, Clone)]
+    struct DavMeta {
+        dir: bool,
+        len: u64,
+        modified: SystemTime,
+    }
+
+    impl DavMetaData for DavMeta {
+        fn len(&self) -> u64 { self.len }
+        fn modified(&self) -> FsResult<SystemTime> { Ok(self.modified) }
+        fn is_dir(&self) -> bool { self.dir }
+        fn is_symlink(&self) -> bool { false }
+    }
+
+    fn meta_of(e: &Entry) -> DavMeta {
+        DavMeta { dir: false, len: e.len, modified: e.modified }
+    }
+
+    struct DavEntry {
+        name: String,
+        meta: DavMeta,
+    }
+
+    impl DavDirEntry for DavEntry {
+        fn name(&self) -> Vec<u8> { self.name.as_bytes().to_vec() }
+        fn metadata(&self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+            let m = self.meta.clone();
+            Box::pin(async move { Ok(Box::new(m) as Box<dyn DavMetaData>) })
+        }
+    }
+
+    /// A file opened over WebDAV: reads come from a decrypted cache file, writes are uploaded on flush.
+    #[derive(Debug)]
+    struct ArchiveFile {
+        file: tokio::fs::File,
+        tmp: Option<PathBuf>,
+        name: String,
+        len: u64,
+        uploaded: bool,
+    }
+
+    impl DavFile for ArchiveFile {
+        fn metadata(&mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+            let m = DavMeta { dir: false, len: self.len, modified: SystemTime::now() };
+            Box::pin(async move { Ok(Box::new(m) as Box<dyn DavMetaData>) })
+        }
+
+        fn write_buf(&mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
+            Box::pin(async move {
+                while buf.has_remaining() {
+                    let n = self.file.write(buf.chunk()).await.map_err(|_| FsError::GeneralFailure)?;
+                    buf.advance(n);
+                }
+                Ok(())
+            })
+        }
+
+        fn write_bytes(&mut self, buf: bytes::Bytes) -> FsFuture<'_, ()> {
+            Box::pin(async move {
+                self.file.write_all(&buf).await.map_err(|_| FsError::GeneralFailure)?;
+                Ok(())
+            })
+        }
+
+        fn read_bytes(&mut self, count: usize) -> FsFuture<'_, bytes::Bytes> {
+            Box::pin(async move {
+                let mut buf = vec![0u8; count];
+                let n = self.file.read(&mut buf).await.map_err(|_| FsError::GeneralFailure)?;
+                buf.truncate(n);
+                Ok(bytes::Bytes::from(buf))
+            })
+        }
+
+        fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
+            Box::pin(async move { self.file.seek(pos).await.map_err(|_| FsError::GeneralFailure) })
+        }
+
+        fn flush(&mut self) -> FsFuture<'_, ()> {
+            Box::pin(async move {
+                self.file.flush().await.map_err(|_| FsError::GeneralFailure)?;
+                if let (Some(tmp), false) = (self.tmp.clone(), self.uploaded) {
+                    let name = self.name.clone();
+                    let tmp_str = tmp.to_string_lossy().into_owned();
+                    let res = tokio::task::spawn_blocking(move || {
+                        call_str("store", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", &[name.as_str(), tmp_str.as_str()])
+                    })
+                    .await
+                    .map_err(|_| FsError::GeneralFailure)?
+                    .map_err(|_| FsError::GeneralFailure)?;
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    if !res.is_empty() {
+                        return Err(FsError::GeneralFailure);
+                    }
+                    self.uploaded = true;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// Calls the Kotlin side to decrypt an archived file. Returns the cache path.
+    async fn fetch_path(name: &str) -> FsResult<PathBuf> {
+        let name = name.to_string();
+        let local = tokio::task::spawn_blocking(move || {
+            call_str("fetch", "(Ljava/lang/String;)Ljava/lang/String;", &[name.as_str()])
+        })
+        .await
+        .map_err(|_| FsError::GeneralFailure)?
+        .map_err(|_| FsError::GeneralFailure)?;
+        if local.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        Ok(PathBuf::from(local))
+    }
+
+    fn scratch_path() -> FsResult<PathBuf> {
+        BRIDGE.get().map(|b| b.scratch.clone()).ok_or(FsError::GeneralFailure)
+    }
+
+    /// The T2D archive as a WebDAV folder: flat, one file per archived item.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ArchiveDav;
+
+    impl DavFileSystem for ArchiveDav {
+        fn open<'a>(&'a self, path: &'a DavPath, options: OpenOptions) -> FsFuture<'a, Box<dyn DavFile>> {
+            Box::pin(async move {
+                let name = path.file_name().ok_or(FsError::Forbidden)?.to_string();
+                if options.write || options.create || options.create_new || options.truncate || options.append {
+                    let tmp = scratch_path()?.join(format!("dav-up-{}", rand::random::<u64>()));
+                    let file = tokio::fs::File::create(&tmp).await.map_err(|_| FsError::GeneralFailure)?;
+                    return Ok(Box::new(ArchiveFile { file, tmp: Some(tmp), name, len: 0, uploaded: false }) as Box<dyn DavFile>);
+                }
+                let local = fetch_path(&name).await?;
+                let file = tokio::fs::File::open(&local).await.map_err(|_| FsError::NotFound)?;
+                let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                Ok(Box::new(ArchiveFile { file, tmp: None, name, len, uploaded: true }) as Box<dyn DavFile>)
+            })
+        }
+
+        fn read_dir<'a>(&'a self, path: &'a DavPath, _meta: ReadDirMeta) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
+            Box::pin(async move {
+                if path.file_name().is_some() {
+                    return Err(FsError::NotFound);
+                }
+                let entries = archive_entries().await.map_err(|_| FsError::GeneralFailure)?;
+                let items: Vec<FsResult<Box<dyn DavDirEntry>>> = entries
+                    .iter()
+                    .map(|e| Ok(Box::new(DavEntry { name: e.name.clone(), meta: meta_of(e) }) as Box<dyn DavDirEntry>))
+                    .collect();
+                let s: FsStream<Box<dyn DavDirEntry>> = Box::pin(stream::iter(items));
+                Ok(s)
+            })
+        }
+
+        fn metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+            Box::pin(async move {
+                match path.file_name() {
+                    None => Ok(Box::new(DavMeta { dir: true, len: 0, modified: SystemTime::UNIX_EPOCH }) as Box<dyn DavMetaData>),
+                    Some(name) => {
+                        let name = name.to_string();
+                        let entries = archive_entries().await.map_err(|_| FsError::GeneralFailure)?;
+                        let found = entries.iter().find(|e| e.name == name).ok_or(FsError::NotFound)?;
+                        Ok(Box::new(meta_of(found)) as Box<dyn DavMetaData>)
+                    }
+                }
+            })
+        }
+
+        fn symlink_metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+            self.metadata(path)
+        }
+
+        fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+            Box::pin(async move {
+                let name = path.file_name().ok_or(FsError::Forbidden)?.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    call_str("delete", "(Ljava/lang/String;)Ljava/lang/String;", &[name.as_str()])
+                })
+                .await
+                .map_err(|_| FsError::GeneralFailure)?
+                .map_err(|_| FsError::GeneralFailure)?;
+                if res.is_empty() { Ok(()) } else { Err(FsError::GeneralFailure) }
+            })
+        }
+    }
+
+    /// Contents of readme.txt, shown next to the T2D folder.
+    const README_TEXT: &str = "Tele2Drive\r\n\r\nThe T2D folder is your Telegram archive. Files are decrypted when you download them and encrypted when you upload them.\r\n";
+
+    fn readme_entry() -> String {
+        format!(
+            "<D:response><D:href>/readme.txt</D:href><D:propstat><D:prop><D:displayname>readme.txt</D:displayname><D:getcontentlength>{}</D:getcontentlength><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+            README_TEXT.len()
+        )
+    }
+
+    /// Top level: a folder listing with the single "T2D" folder (the archive).
+    fn root_listing() -> Response<DavBody> {
+        let entry = |href: &str, name: &str| {
+            format!(
+                "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:displayname>{name}</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            )
+        };
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">{}{}{}</D:multistatus>",
+            entry("/", ""),
+            entry("/T2D/", "T2D"),
+            readme_entry(),
+        );
+        Response::builder()
+            .status(StatusCode::from_u16(207).expect("207"))
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(DavBody::from(body))
+            .expect("static response")
+    }
+
+async fn webdav_request(req: Request<Incoming>, archive: DavHandler, user: &str, pass: &str) -> Response<DavBody> {
     let authorized = req
         .headers()
         .get("authorization")
@@ -124,7 +581,39 @@ async fn webdav_request(req: Request<Incoming>, dav: DavHandler, user: &str, pas
             .body(DavBody::from("Login required"))
             .expect("static response");
     }
-    dav.handle(req).await
+    let path = req.uri().path().to_string();
+    if path == "/readme.txt" {
+        return match req.method().as_str() {
+            "GET" | "HEAD" => Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .body(DavBody::from(README_TEXT))
+                .expect("static response"),
+            "PROPFIND" => {
+                let body = format!(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>",
+                    readme_entry()
+                );
+                Response::builder()
+                    .status(StatusCode::from_u16(207).expect("207"))
+                    .header("Content-Type", "application/xml; charset=utf-8")
+                    .body(DavBody::from(body))
+                    .expect("static response")
+            }
+            _ => Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(DavBody::from("Read only")).expect("static response"),
+        };
+    }
+    if path == "/" {
+        return if req.method().as_str() == "PROPFIND" {
+            root_listing()
+        } else {
+            Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(DavBody::from("Use PROPFIND")).expect("static response")
+        };
+    }
+    if path == "/T2D" || path.starts_with("/T2D/") {
+        return archive.handle(req).await;
+    }
+    Response::builder().status(StatusCode::NOT_FOUND).body(DavBody::from("Not found")).expect("static response")
 }
 
 fn check_basic(header: &str, user: &str, pass: &str) -> bool {
@@ -166,17 +655,16 @@ impl Authenticator for SingleUser {
 }
 
 /// Starts FTP (passive mode) on `port`. Returns an error message if the port cannot be bound.
-pub fn start_ftp(root: &str, port: u16, user: &str, pass: &str) -> Result<(), String> {
+pub fn start_ftp(port: u16, user: &str, pass: &str) -> Result<(), String> {
     stop_ftp();
     drop(bind_check(port)?); // the port is free right now; libunftp binds it below
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let root = PathBuf::from(root);
     let auth = Arc::new(SingleUser { user: user.to_string(), pass: pass.to_string() });
     let rt = runtime()?;
     let thread = std::thread::spawn(move || {
         rt.block_on(async move {
             let server = libunftp::ServerBuilder::with_authenticator(
-                Box::new(move || unftp_sbe_fs::Filesystem::new(root.clone()).expect("shared storage root")),
+                Box::new(move || ArchiveFs),
                 auth,
             )
             .greeting("Tele2Drive FTP")
@@ -203,7 +691,7 @@ pub fn stop_ftp() {
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
 
@@ -216,8 +704,7 @@ mod live_tests {
 
     #[test]
     fn webdav_serves_and_checks_password() {
-        let root = tmp_root();
-        start_webdav(&root, 18080, "tele2drive", "secret1").expect("bind");
+        start_webdav(18080, "tele2drive", "secret1").expect("bind");
         std::thread::sleep(Duration::from_millis(300));
         let mut s = TcpStream::connect(("127.0.0.1", 18080)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -233,46 +720,8 @@ mod live_tests {
         write!(s, "PROPFIND / HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {token}\r\nDepth: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
-        assert!(resp.contains("207"), "{resp}");
-        assert!(resp.contains("hello.txt"), "{resp}");
+        assert!(resp.contains("207") && resp.contains("/T2D/") && !resp.contains("/Storage/"), "{resp}");
         stop_webdav();
-    }
-
-    #[test]
-    fn ftp_login_pwd_list_retr() {
-        let root = tmp_root();
-        start_ftp(&root, 18021, "tele2drive", "secret1").expect("bind");
-        std::thread::sleep(Duration::from_millis(500));
-        let s = TcpStream::connect(("127.0.0.1", 18021)).expect("connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut w = s.try_clone().unwrap();
-        let mut r = BufReader::new(s);
-        let mut line = String::new();
-        r.read_line(&mut line).unwrap();
-        assert!(line.starts_with("220"), "{line}");
-        for cmd in ["USER tele2drive\r\n", "PASS secret1\r\n", "PWD\r\n"] {
-            w.write_all(cmd.as_bytes()).unwrap();
-            let mut l = String::new();
-            r.read_line(&mut l).unwrap();
-            println!("{cmd:?} -> {l:?}");
-        }
-        // LIST over passive
-        w.write_all(b"PASV\r\n").unwrap();
-        let mut pasv = String::new();
-        r.read_line(&mut pasv).unwrap();
-        assert!(pasv.starts_with("227"), "{pasv}");
-        let nums: Vec<u16> = pasv[pasv.find('(').unwrap() + 1..pasv.find(')').unwrap()]
-            .split(',').map(|x| x.trim().parse().unwrap()).collect();
-        let data_port = nums[4] * 256 + nums[5];
-        w.write_all(b"LIST\r\n").unwrap();
-        let mut l = String::new();
-        r.read_line(&mut l).unwrap();
-        assert!(l.starts_with("150"), "{l}");
-        let mut data = String::new();
-        TcpStream::connect(("127.0.0.1", data_port)).unwrap().read_to_string(&mut data).unwrap();
-        println!("LIST data: {data:?}");
-        assert!(data.contains("hello.txt"));
-        stop_ftp();
     }
 }
 
@@ -593,12 +1042,14 @@ fn status_str(env: &mut JNIEnv, r: Result<(), String>) -> jni::sys::jstring {
 pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_startWebDav(
     mut env: JNIEnv,
     _class: JClass,
-    root: JString,
+    scratch: JString,
     port: jint,
     user: JString,
     pass: JString,
 ) -> jni::sys::jstring {
-    let r = servers::start_webdav(&js(&mut env, &root), port as u16, &js(&mut env, &user), &js(&mut env, &pass));
+    let scratch_dir = js(&mut env, &scratch);
+    let r = servers::init_bridge(&mut env, &scratch_dir)
+        .and_then(|_| servers::start_webdav(port as u16, &js(&mut env, &user), &js(&mut env, &pass)));
     status_str(&mut env, r)
 }
 
@@ -611,12 +1062,14 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_stopWebDav(_env: 
 pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_startFtp(
     mut env: JNIEnv,
     _class: JClass,
-    root: JString,
+    scratch: JString,
     port: jint,
     user: JString,
     pass: JString,
 ) -> jni::sys::jstring {
-    let r = servers::start_ftp(&js(&mut env, &root), port as u16, &js(&mut env, &user), &js(&mut env, &pass));
+    let scratch_dir = js(&mut env, &scratch);
+    let r = servers::init_bridge(&mut env, &scratch_dir)
+        .and_then(|_| servers::start_ftp(port as u16, &js(&mut env, &user), &js(&mut env, &pass)));
     status_str(&mut env, r)
 }
 

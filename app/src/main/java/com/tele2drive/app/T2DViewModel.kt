@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.SecureRandom
+import android.os.ParcelFileDescriptor
+import kotlinx.coroutines.runBlocking
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -103,6 +105,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx = app
     private val work = File(app.cacheDir, "t2d").apply { mkdirs() }
     private val thumbDir = File(app.cacheDir, "thumbs").apply { mkdirs() }
+    private val ftpCache = File(app.cacheDir, "ftp-cache").apply { mkdirs() }
     private val prefs = PrefsStore(app)
     private val tg = TelegramRepo(app.filesDir)
 
@@ -345,8 +348,11 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Encrypts the file into parts, uploads up to UPLOAD_PARALLELISM parts at once, then deletes local copies. */
-    private suspend fun backupOne(item: MediaItem, key: ByteArray, tid: Long): List<Long> {
-        val fd = MediaScan.openFd(ctx, item.uri)
+    private suspend fun backupOne(item: MediaItem, key: ByteArray, tid: Long): List<Long> =
+        uploadFd(MediaScan.openFd(ctx, item.uri), key, tid)
+
+    /** Encrypts an open file descriptor into parts, uploads them, and returns the message ids. */
+    private suspend fun uploadFd(fd: Int, key: ByteArray, tid: Long): List<Long> {
         val prefix = File(work, randomName()).path
         val count = NativeCore.encryptFdToParts(key, fd, prefix, Config.PART_BYTES)
         val finished = AtomicInteger(0)
@@ -387,13 +393,97 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Removes one file from Telegram (its parts and preview), then from the index. */
-    fun deleteFromArchive(e: Entry) = launchSafe {
-        val d = db ?: return@launchSafe
+    fun deleteFromArchive(e: Entry) = launchSafe { deleteEntry(e) }
+
+    private suspend fun deleteEntry(e: Entry) {
+        val d = db ?: return
         val ids = (e.parts + e.thumb).filter { it != 0L }.toLongArray()
         tg.deleteMessages(chatId, ids)
         d.entries.removeAll { it.mediaId == e.mediaId }
         saveDb(d)
         _ui.update { it.copy(archive = d.entries.toList(), status = "Deleted ${e.name}") }
+    }
+
+    // ---------- FTP bridge: called from the Rust FTP server on its own thread ----------
+
+    /** One line per archived file: name, size, modified seconds * 1000. Flat list, live from the index. */
+    fun ftpList(): String {
+        val d = db ?: return ""
+        return d.entries.joinToString("\n") { e ->
+            "${e.name.replace('\t', ' ').replace('\n', ' ')}\t${e.size}\t${e.date * 1000}"
+        }
+    }
+
+    /** Decrypts an archived file into the FTP cache and returns its path, or "" if it is not there. */
+    fun ftpFetch(name: String): String {
+        val e = db?.entries?.firstOrNull { it.name == name } ?: return ""
+        return runBlocking(Dispatchers.IO) {
+            val mk = metaKey ?: return@runBlocking ""
+            val out = File(ftpCache, "${e.mediaId}-${e.name}")
+            if (!out.exists()) {
+                val tmp = File(work, randomName())
+                fetchEntryTo(e, mk, tmp)
+                tmp.renameTo(out)
+            }
+            out.path
+        }
+    }
+
+    /** Downloads, joins and decrypts one archived file into [dest]. */
+    private suspend fun fetchEntryTo(e: Entry, key: ByteArray, dest: File) {
+        if (e.parts.isEmpty()) throw IllegalStateException("No parts recorded")
+        val prefix = File(work, randomName()).path
+        val joined = File(work, randomName())
+        try {
+            e.parts.forEachIndexed { i, msgId ->
+                val (fileId, src) = tg.downloadDocument(chatId, msgId)
+                src.copyTo(File("$prefix.%03d".format(i + 1)), overwrite = true)
+                tg.releaseFile(fileId)
+            }
+            NativeCore.concatParts(prefix, e.parts.size, joined.path)
+            NativeCore.decryptFile(key, joined.path, dest.path)
+        } finally {
+            joined.delete()
+            for (i in 1..e.parts.size) File("$prefix.%03d".format(i)).delete()
+        }
+    }
+
+    /** Encrypts a file that FTP uploaded and backs it up to the channel. Returns "" or the error. */
+    fun ftpStore(name: String, path: String): String {
+        val mk = metaKey ?: return "Vault is locked"
+        val d = db ?: return "Vault is not ready"
+        val f = File(path)
+        return runBlocking(Dispatchers.IO) {
+            val tid = addTransfer(name, upload = true)
+            try {
+                val fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
+                val parts = uploadFd(fd, mk, tid)
+                finishTransfer(tid)
+                val mime = android.webkit.MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+                // Negative id: never collides with MediaStore ids, which are positive.
+                d.entries.add(Entry(-System.nanoTime(), name, mime, f.length(), parts, System.currentTimeMillis() / 1000, 0))
+                saveDb(d)
+                _ui.update { it.copy(archive = d.entries.toList(), status = "Uploaded $name over FTP") }
+                ""
+            } catch (e: Exception) {
+                finishTransfer(tid, e.message ?: "Upload failed")
+                e.message ?: "Upload failed"
+            }
+        }
+    }
+
+    /** Deletes one archived file by name. Returns "" or the error. */
+    fun ftpDelete(name: String): String {
+        val e = db?.entries?.firstOrNull { it.name == name } ?: return "No such file"
+        return runBlocking(Dispatchers.IO) {
+            try {
+                deleteEntry(e)
+                ""
+            } catch (ex: Exception) {
+                ex.message ?: "Delete failed"
+            }
+        }
     }
 
     /** Decrypted preview file for the Drive list. Cached. Null if the item has no preview. */
@@ -527,7 +617,6 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             ctx.stopService(Intent(ctx, WebDavService::class.java))
             return
         }
-        if (!Perms.allFiles()) post("Allow all files access in Settings so WebDAV and FTP can reach your files")
         try {
             ctx.startForegroundService(Intent(ctx, WebDavService::class.java))
         } catch (e: Exception) {
@@ -678,4 +767,22 @@ object SecureStore {
             null
         }
     }
+}
+
+/**
+ * One engine per process. The Telegram client and the unlocked vault live here, not in a screen,
+ * so the foreground service keeps them running after the app is closed.
+ */
+object T2DEngine {
+    @Volatile
+    private var appRef: android.app.Application? = null
+
+    fun init(app: android.app.Application) {
+        if (appRef == null) appRef = app
+    }
+
+    val app: android.app.Application
+        get() = appRef ?: error("T2DEngine is not initialised")
+
+    val vm: T2DViewModel by lazy { T2DViewModel(app) }
 }

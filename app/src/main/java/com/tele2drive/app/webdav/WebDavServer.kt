@@ -2,6 +2,7 @@ package com.tele2drive.app.webdav
 
 import android.os.Environment
 import com.tele2drive.app.core.NativeCore
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -20,7 +21,8 @@ object WebDavController {
     fun start(port: Int, user: String, pass: String) {
         NativeCore.stopWebDav()
         status.value = "Starting…"
-        val err = NativeCore.startWebDav(root(), port, user, pass)
+        val scratch = File(com.tele2drive.app.T2DEngine.app.cacheDir, "ftp-scratch").apply { mkdirs() }
+        val err = NativeCore.startWebDav(scratch.path, port, user, pass)
         if (err.isNotEmpty()) {
             running = false
             status.value = err
@@ -63,7 +65,8 @@ object FtpController {
     fun start(port: Int, user: String, pass: String) {
         NativeCore.stopFtp()
         status.value = "Starting…"
-        val err = NativeCore.startFtp(WebDavController.root(), port, user, pass)
+        val scratch = File(com.tele2drive.app.T2DEngine.app.cacheDir, "ftp-scratch").apply { mkdirs() }
+        val err = NativeCore.startFtp(scratch.path, port, user, pass)
         if (err.isNotEmpty()) {
             running = false
             status.value = err

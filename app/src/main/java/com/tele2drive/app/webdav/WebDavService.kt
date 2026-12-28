@@ -18,6 +18,8 @@ class WebDavService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannel()
+        com.tele2drive.app.T2DEngine.init(application)
+        com.tele2drive.app.T2DEngine.vm // starts Telegram and unlocks the vault
         val n = notification()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
