@@ -55,7 +55,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
 import com.tele2drive.app.Config
+import com.tele2drive.app.ProxyCfg
 import com.tele2drive.app.Step
 import com.tele2drive.app.T2DViewModel
 import com.tele2drive.app.Transfer
@@ -191,7 +195,7 @@ private fun PermissionsScreen(onContinue: () -> Unit) {
     PermRow("Unrestricted battery", "Stops Android from pausing backups in the background.", p.state.battery) {
         openBatterySettings(ctx)
     }
-    PermRow("All files access", "Lets the Files tab browse and delete files.", p.state.allFiles) {
+    PermRow("All files access", "Needed by the WebDAV file server to reach your files.", p.state.allFiles) {
         openAllFilesSettings(ctx)
     }
     PrimaryButton("Continue", enabled = p.state.media, onClick = onContinue)
@@ -219,8 +223,8 @@ private fun PermRow(title: String, body: String, granted: Boolean, onGrant: () -
 @Composable
 private fun MainScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val labels = listOf("Drive", "Downloaded", "Files", "Transfers", "Settings")
-    val icons = listOf(Icons.Filled.Home, Icons.Filled.Check, Icons.Filled.List, Icons.Filled.Refresh, Icons.Filled.Settings)
+    val labels = listOf("Drive", "Downloaded", "Transfers", "Settings")
+    val icons = listOf(Icons.Filled.Home, Icons.Filled.Check, Icons.Filled.Refresh, Icons.Filled.Settings)
     val p = rememberPerms()
     val mediaL = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { p.refresh() }
 
@@ -261,8 +265,7 @@ private fun MainScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
             when (tab) {
                 0 -> DriveTab(s, vm, p.state.media, { mediaL.launch(MediaPerms.required()) }) { vm.restore(listOf(it)) }
                 1 -> DownloadedTab(s) { vm.restore(s.archive) }
-                2 -> FilesTab(p.state.allFiles)
-                3 -> TransfersTab(s)
+                2 -> TransfersTab(s)
                 else -> SettingsTab(s, vm, p.state)
             }
         }
@@ -292,6 +295,13 @@ private fun DriveTab(s: UiState, vm: T2DViewModel, mediaGranted: Boolean, onGran
                 Text("Your archive", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                 IconButton(onClick = { searching = !searching }) {
                     Icon(Icons.Filled.Search, contentDescription = "Search")
+                }
+            }
+        }
+        if (s.running) {
+            item {
+                OutlinedButton(onClick = { vm.requestStopBackup() }, enabled = !s.stopping, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (s.stopping) "Stopping after current file…" else "Stop after current file")
                 }
             }
         }
@@ -460,108 +470,6 @@ private fun DownloadedTab(s: UiState, onRestoreAll: () -> Unit) {
     }
 }
 
-// ---------- Files (device browser with delete) ----------
-
-@Composable
-private fun FilesTab(allFiles: Boolean) {
-    val ctx = LocalContext.current
-    val root = Environment.getExternalStorageDirectory()
-    var dirPath by rememberSaveable { mutableStateOf(root.absolutePath) }
-    var refresh by remember { mutableIntStateOf(0) }
-    var pending by remember { mutableStateOf<File?>(null) }
-    val dir = File(dirPath)
-    val entries = remember(dirPath, refresh, allFiles) {
-        dir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
-    }
-
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { dirPath = dir.parent ?: dirPath }, enabled = dirPath != root.absolutePath) {
-                    Icon(Icons.Filled.ArrowBack, contentDescription = "Up")
-                }
-                Text(
-                    dir.absolutePath.removePrefix(root.absolutePath).ifEmpty { "/" },
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = { refresh++ }) { Icon(Icons.Filled.Refresh, contentDescription = "Refresh") }
-            }
-        }
-        if (!allFiles) {
-            item {
-                ElevatedCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Allow access to all files to browse and delete them here.", style = MaterialTheme.typography.bodyMedium)
-                        Button(onClick = { openAllFilesSettings(ctx) }, modifier = Modifier.fillMaxWidth()) {
-                            Text("Allow access to all files")
-                        }
-                    }
-                }
-            }
-        }
-        if (entries.isEmpty()) {
-            item { EmptyState(title = "Empty folder", body = "Nothing here, or access to files is not allowed yet.") }
-        }
-        items(entries, key = { it.absolutePath }) { f ->
-            ElevatedCard(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = f.isDirectory) { dirPath = f.absolutePath }
-                        .padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(f.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            if (f.isDirectory) "Folder" else sizeText(f.length()),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    FileMenu(onDelete = { pending = f })
-                }
-            }
-        }
-    }
-
-    pending?.let { f ->
-        AlertDialog(
-            onDismissRequest = { pending = null },
-            title = { Text("Delete ${f.name}?") },
-            text = { Text(if (f.isDirectory) "The folder and everything inside it will be deleted. This cannot be undone." else "This cannot be undone.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        runCatching { if (f.isDirectory) f.deleteRecursively() else f.delete() }
-                        pending = null
-                        refresh++
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) { Text("Delete") }
-            },
-            dismissButton = { OutlinedButton(onClick = { pending = null }) { Text("Cancel") } },
-        )
-    }
-}
-
-@Composable
-private fun FileMenu(onDelete: () -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More") }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(text = { Text("Delete") }, onClick = { open = false; onDelete() })
-        }
-    }
-}
-
 // ---------- Transfers ----------
 
 @Composable
@@ -616,6 +524,10 @@ private fun TransferRow(t: Transfer) {
 private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
     val ctx = LocalContext.current
     val mediaL = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    var editProxy by remember { mutableStateOf(false) }
+    if (editProxy) {
+        ProxyDialog(s.proxy, onSave = { vm.saveProxy(it); editProxy = false }, onDismiss = { editProxy = false })
+    }
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -644,6 +556,8 @@ private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
         item { SectionTitle("Vault") }
         item { SettingRow("Telegram channel", "${Config.CHANNEL_TITLE} · private") }
         item { SettingRow("Password hint", s.hint.ifBlank { "Not set" }) }
+        item { SectionTitle("Connection") }
+        item { ProxyRow(s.proxy) { editProxy = true } }
         item { SectionTitle("File server (WebDAV)") }
         item {
             SwitchRow("Share files over WebDAV", "Lets file managers on your Wi-Fi browse, upload and delete files. Login required.", s.webdavOn) { vm.setWebDav(it) }
@@ -666,7 +580,7 @@ private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
             PermRow("Unrestricted battery", "Stops Android from pausing backups", perms.battery) { openBatterySettings(ctx) }
         }
         item {
-            PermRow("All files access", "Used by the Files tab", perms.allFiles) { openAllFilesSettings(ctx) }
+            PermRow("All files access", "Used by the WebDAV file server", perms.allFiles) { openAllFilesSettings(ctx) }
         }
         item { SectionTitle("About") }
         item { SettingRow("Version", "0.1.0") }
@@ -933,3 +847,67 @@ private fun sizeText(b: Long): String = when {
 
 private fun dateText(epochSeconds: Long): String =
     if (epochSeconds <= 0L) "" else SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(epochSeconds * 1000))
+
+private fun proxySummary(p: ProxyCfg): String = when (p.type) {
+    "socks5" -> "SOCKS5 ${p.host}:${p.port}"
+    "mtproto" -> "MTProto ${p.host}:${p.port}"
+    else -> "Off"
+}
+
+@Composable
+private fun ProxyRow(cfg: ProxyCfg, onClick: () -> Unit) {
+    ElevatedCard(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Telegram proxy", style = MaterialTheme.typography.bodyLarge)
+                Text(proxySummary(cfg), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProxyDialog(cfg: ProxyCfg, onSave: (ProxyCfg) -> Unit, onDismiss: () -> Unit) {
+    var type by remember { mutableStateOf(cfg.type) }
+    var host by remember { mutableStateOf(cfg.host) }
+    var port by remember { mutableStateOf(cfg.port) }
+    var user by remember { mutableStateOf(cfg.user) }
+    var secret by remember { mutableStateOf(cfg.secret) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Telegram proxy") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("none" to "Off", "socks5" to "SOCKS5", "mtproto" to "MTProto").forEach { (v, label) ->
+                        FilterChip(selected = type == v, onClick = { type = v }, label = { Text(label) })
+                    }
+                }
+                if (type != "none") {
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Server") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = port, onValueChange = { port = it.filter(Char::isDigit) }, label = { Text("Port") },
+                        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (type == "socks5") {
+                    OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Username (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = secret, onValueChange = { secret = it }, label = { Text("Password (optional)") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (type == "mtproto") {
+                    OutlinedTextField(
+                        value = secret, onValueChange = { secret = it }, label = { Text("MTProto secret") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(ProxyCfg(type, host.trim(), port.trim(), user.trim(), secret.trim())) }) { Text("Save") }
+        },
+        dismissButton = { OutlinedButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}

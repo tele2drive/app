@@ -14,7 +14,15 @@ import com.tele2drive.app.media.MediaItem
 import com.tele2drive.app.media.MediaPerms
 import com.tele2drive.app.media.MediaScan
 import com.tele2drive.app.media.Perms
+import android.content.Intent
 import com.tele2drive.app.webdav.WebDavController
+import com.tele2drive.app.webdav.WebDavService
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicInteger
 import com.tele2drive.app.media.saveToDownloads
 import com.tele2drive.app.telegram.AuthStep
 import com.tele2drive.app.telegram.TelegramRepo
@@ -40,6 +48,15 @@ data class Transfer(
     val error: String? = null,
 )
 
+/** Telegram proxy settings. type: "none", "socks5" or "mtproto". */
+data class ProxyCfg(
+    val type: String = "none",
+    val host: String = "",
+    val port: String = "",
+    val user: String = "",
+    val secret: String = "",
+)
+
 data class UiState(
     val step: Step = Step.Loading,
     val status: String = "Connecting to Telegram…",
@@ -62,6 +79,8 @@ data class UiState(
     val webdavUser: String = "",
     val webdavPass: String = "",
     val webdavAddress: String = "",
+    val proxy: ProxyCfg = ProxyCfg(),
+    val stopping: Boolean = false,
 )
 
 class T2DViewModel(app: Application) : AndroidViewModel(app) {
@@ -91,8 +110,10 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 backupVideos = prefs.getBool("backup_videos", true),
             )
         }
-        if (prefs.getBool("webdav_on", false)) startWebDav()
         tg.start()
+        _ui.update { it.copy(proxy = loadProxy()) }
+        applyProxy(loadProxy())
+        if (prefs.getBool("webdav_on", false)) startWebDav()
         viewModelScope.launch { tg.auth.collect { onAuth(it) } }
         viewModelScope.launch { tg.errors.collect { post(it) } }
     }
@@ -214,8 +235,17 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- backup ----------
 
+    private var stopRequested = false
+
+    /** Finishes the file in progress, then stops. Nothing is cut off mid-upload. */
+    fun requestStopBackup() {
+        stopRequested = true
+        _ui.update { it.copy(stopping = true, status = "Stopping after the current file…") }
+    }
+
     fun startBackup() {
         if (backupJob?.isActive == true) return
+        stopRequested = false
         backupJob = launchSafe {
             if (!MediaPerms.granted(ctx)) {
                 post("Allow photo & video access first")
@@ -232,13 +262,16 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                     else -> false
                 }
             }
-            _ui.update { it.copy(running = true, done = 0, total = todo.size, status = "Backing up ${todo.size} files…") }
+            _ui.update {
+                it.copy(running = true, stopping = false, done = 0, total = todo.size, status = "Backing up ${todo.size} files…")
+            }
 
-            todo.forEachIndexed { i, item ->
+            for ((i, item) in todo.withIndex()) {
+                if (stopRequested) break
                 val tid = addTransfer(item.name, upload = true)
                 try {
                     val parts = backupOne(item, mk, tid)
-                    val thumb = runCatching { uploadThumb(item, mk) }.getOrDefault(0L)
+                    val thumb = runCatching { previewFor(item.uri, mk) }.getOrDefault(0L)
                     d.entries.add(Entry(item.id, item.name, item.mime, item.size, parts, item.date, thumb))
                     saveDb(d)
                     finishTransfer(tid)
@@ -252,41 +285,75 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 _ui.update { it.copy(done = i + 1, archive = d.entries.toList(), status = "Backed up ${item.name}") }
             }
+            if (!stopRequested) backfillPreviews(d, mk)
             flushDelete()
             _ui.update {
-                it.copy(running = false, status = if (todo.isEmpty()) "Everything is already backed up" else "Backup complete")
+                it.copy(
+                    running = false,
+                    stopping = false,
+                    status = when {
+                        stopRequested -> "Stopped. Files uploaded so far are safe."
+                        todo.isEmpty() -> "Everything is already backed up"
+                        else -> "Backup complete"
+                    },
+                )
             }
         }
     }
 
-    /** Encrypts straight from the content fd into parts, uploads each, then deletes the local parts. */
+    /** Adds previews to archived items that have none (backups made before previews existed). */
+    private suspend fun backfillPreviews(d: Db, key: ByteArray) {
+        if (d.entries.none { it.thumb == 0L }) return
+        val byId = MediaScan.list(ctx).associateBy { it.id }
+        var changed = 0
+        for (idx in d.entries.indices) {
+            if (stopRequested) break
+            val e = d.entries[idx]
+            if (e.thumb != 0L) continue
+            val item = byId[e.mediaId] ?: continue // original already deleted from the phone
+            val tid = runCatching { previewFor(item.uri, key) }.getOrDefault(0L)
+            if (tid != 0L) {
+                d.entries[idx] = Entry(e.mediaId, e.name, e.mime, e.size, e.parts, e.date, tid)
+                changed++
+                if (changed % 20 == 0) saveDb(d)
+            }
+        }
+        if (changed > 0) saveDb(d)
+    }
+
+    /** Encrypts the file into parts, uploads up to UPLOAD_PARALLELISM parts at once, then deletes local copies. */
     private suspend fun backupOne(item: MediaItem, key: ByteArray, tid: Long): List<Long> {
         val fd = MediaScan.openFd(ctx, item.uri)
         val prefix = File(work, randomName()).path
         val count = NativeCore.encryptFdToParts(key, fd, prefix, Config.PART_BYTES)
-        val ids = mutableListOf<Long>()
+        val finished = AtomicInteger(0)
+        val gate = Semaphore(UPLOAD_PARALLELISM)
         try {
-            for (i in 1..count) {
-                val part = File("$prefix.%03d".format(i))
-                // Random names: the channel never shows the original file name.
-                val named = File(work, randomName())
-                if (!part.renameTo(named)) throw IllegalStateException("Cannot prepare part $i")
-                try {
-                    ids += tg.sendFile(chatId, named.path)
-                } finally {
-                    named.delete()
-                }
-                progressTransfer(tid, i.toFloat() / count)
+            return coroutineScope {
+                (1..count).map { i ->
+                    async(Dispatchers.IO) {
+                        gate.withPermit {
+                            val part = File("$prefix.%03d".format(i))
+                            // Random names: the channel never shows the original file name.
+                            val named = File(work, randomName())
+                            if (!part.renameTo(named)) throw IllegalStateException("Cannot prepare part $i")
+                            try {
+                                tg.sendFile(chatId, named.path)
+                            } finally {
+                                named.delete()
+                            }
+                        }.also { progressTransfer(tid, finished.incrementAndGet().toFloat() / count) }
+                    }
+                }.awaitAll()
             }
         } finally {
             for (i in 1..count) File("$prefix.%03d".format(i)).delete()
         }
-        return ids
     }
 
-    /** Encrypted JPEG preview, uploaded as its own small message. Returns its message id (0 = none). */
-    private suspend fun uploadThumb(item: MediaItem, key: ByteArray): Long {
-        val bytes = MediaScan.thumbnail(ctx, item.uri) ?: return 0L
+    /** Creates the encrypted preview for one media URI and uploads it. Returns its message id, or 0 if none. */
+    private suspend fun previewFor(uri: Uri, key: ByteArray): Long {
+        val bytes = MediaScan.thumbnail(ctx, uri) ?: return 0L
         val enc = Crypto.encryptBytes(work, key, bytes)
         val f = File(work, randomName()).apply { writeBytes(enc) }
         return try {
@@ -400,16 +467,18 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         if (on) {
             startWebDav()
         } else {
-            WebDavController.stop()
+            ctx.stopService(Intent(ctx, WebDavService::class.java))
             _ui.update { it.copy(webdavOn = false, webdavAddress = "") }
         }
     }
 
+    /** Stores a new password. The service restarts with it if it is running. */
     fun regenerateWebDavPassword() {
         prefs.setString("webdav_pass", randomPass())
-        if (WebDavController.running) startWebDav()
+        if (_ui.value.webdavOn) startWebDav()
     }
 
+    /** Runs the server inside a foreground service, so Android does not kill it in the background. */
     private fun startWebDav() {
         if (!Perms.allFiles()) {
             prefs.setBool("webdav_on", false)
@@ -419,16 +488,18 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         }
         val user = prefs.getString("webdav_user", "tele2drive")
         val pass = prefs.getString("webdav_pass", "").ifBlank { randomPass().also { prefs.setString("webdav_pass", it) } }
+        prefs.setString("webdav_user", user)
         try {
-            WebDavController.start(WEBDAV_PORT, user, pass)
-            val host = WebDavController.lanAddress() ?: "phone-ip"
-            _ui.update {
-                it.copy(webdavOn = true, webdavUser = user, webdavPass = pass, webdavAddress = "http://$host:$WEBDAV_PORT/")
-            }
+            ctx.startForegroundService(Intent(ctx, WebDavService::class.java))
         } catch (e: Exception) {
             prefs.setBool("webdav_on", false)
             _ui.update { it.copy(webdavOn = false) }
             post("File server failed to start: ${e.message ?: "unknown error"}")
+            return
+        }
+        val host = WebDavController.lanAddress() ?: "phone-ip"
+        _ui.update {
+            it.copy(webdavOn = true, webdavUser = user, webdavPass = pass, webdavAddress = "http://$host:$WEBDAV_PORT/")
         }
     }
 
@@ -436,6 +507,32 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         val alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
         val rng = SecureRandom()
         return (1..16).map { alphabet[rng.nextInt(alphabet.length)] }.joinToString("")
+    }
+
+    // ---------- proxy ----------
+
+    private fun loadProxy(): ProxyCfg = ProxyCfg(
+        type = prefs.getString("proxy_type", "none"),
+        host = prefs.getString("proxy_host", ""),
+        port = prefs.getString("proxy_port", ""),
+        user = prefs.getString("proxy_user", ""),
+        secret = prefs.getString("proxy_secret", ""),
+    )
+
+    fun saveProxy(cfg: ProxyCfg) {
+        prefs.setString("proxy_type", cfg.type)
+        prefs.setString("proxy_host", cfg.host)
+        prefs.setString("proxy_port", cfg.port)
+        prefs.setString("proxy_user", cfg.user)
+        prefs.setString("proxy_secret", cfg.secret)
+        _ui.update { it.copy(proxy = cfg) }
+        applyProxy(cfg)
+    }
+
+    private fun applyProxy(cfg: ProxyCfg) {
+        launchSafe {
+            tg.applyProxy(cfg.type, cfg.host, cfg.port.toIntOrNull() ?: 0, cfg.user, cfg.secret)
+        }
     }
 
     // ---------- helpers ----------
@@ -458,6 +555,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 }
 
 private const val WEBDAV_PORT = 8080
+private const val UPLOAD_PARALLELISM = 3
 
 /** 1 = photo, 2 = video, 3 = other. */
 private fun kindOfMime(mime: String): Int = when {

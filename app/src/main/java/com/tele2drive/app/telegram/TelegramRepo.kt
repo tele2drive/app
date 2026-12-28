@@ -94,13 +94,23 @@ class TelegramRepo(private val filesDir: File) {
 
     // ---------- channel ----------
 
-    /** Finds the private "T2D" channel, or creates it. */
+    /**
+     * Finds the private "T2D" channel in the main list, the archive, or by search.
+     * Creates one only when none exists, so the user never gets a second channel.
+     */
     suspend fun findOrCreateChannel(): Long {
-        val ids = try {
-            send(TdApi.GetChats(TdApi.ChatListMain(), 200)).chatIds
-        } catch (_: Exception) {
-            LongArray(0) // empty chat list reports an error
+        val lists = listOf<TdApi.ChatList>(TdApi.ChatListMain(), TdApi.ChatListArchive())
+        for (list in lists) {
+            // TDLib loads chats lazily; keep going until it reports there are no more.
+            for (n in 0 until 20) {
+                if (runCatching { send(TdApi.LoadChats(list, 100)) }.isFailure) break
+            }
         }
+        val ids = linkedSetOf<Long>()
+        for (list in lists) {
+            runCatching { send(TdApi.GetChats(list, 500)).chatIds }.onSuccess { ids += it.toList() }
+        }
+        runCatching { send(TdApi.SearchChats(Config.CHANNEL_TITLE, 50)).chatIds }.onSuccess { ids += it.toList() }
         for (id in ids) {
             val chat = send(TdApi.GetChat(id))
             val isChannel = (chat.type as? TdApi.ChatTypeSupergroup)?.isChannel == true
@@ -110,21 +120,38 @@ class TelegramRepo(private val filesDir: File) {
         return send(TdApi.CreateNewSupergroupChat(Config.CHANNEL_TITLE, false, true, "", null, 0, false)).id
     }
 
-    /** Returns (message id, bytes) of the pinned db.json, or null if none. */
-    /** Returns (message id, bytes) of db.json: the first post in the channel, or null if the channel is empty. */
+    /**
+     * Returns (message id, bytes) of db.json, or null if the channel has none.
+     * Walks the whole history and matches the file name, so service messages or
+     * other posts never hide db.json (which previously caused a second db.json).
+     */
     suspend fun readPinnedDb(chatId: Long): Pair<Long, ByteArray>? {
         var from = 0L
-        var oldest: TdApi.Message? = null
+        var found: TdApi.Message? = null
         while (true) {
             val batch = send(TdApi.GetChatHistory(chatId, from, 0, 100, false)).messages ?: break
             if (batch.isEmpty()) break
-            oldest = batch.last()
-            from = oldest.id
+            for (m in batch) {
+                val doc = (m.content as? TdApi.MessageDocument)?.document
+                if (doc != null && doc.fileName == "db.json") found = m // later batches are older, so the last match is the first post
+            }
+            from = batch.last().id
         }
-        val msg = oldest ?: return null
-        val doc = (msg.content as? TdApi.MessageDocument)?.document ?: return null
+        val msg = found ?: return null
+        val doc = (msg.content as TdApi.MessageDocument).document
         val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
         return msg.id to File(file.local.path).readBytes()
+    }
+
+    /** Applies the Telegram proxy. type: "none", "socks5" or "mtproto". */
+    suspend fun applyProxy(type: String, host: String, port: Int, user: String, secret: String) {
+        if (type == "none" || host.isBlank() || port <= 0) {
+            send(TdApi.DisableProxy())
+            return
+        }
+        val proxyType: TdApi.ProxyType =
+            if (type == "mtproto") TdApi.ProxyTypeMtproto(secret) else TdApi.ProxyTypeSocks5(user, secret)
+        send(TdApi.AddProxy(host, port, true, proxyType))
     }
 
     /** Uploads a local file as a document and waits until Telegram confirms it. */
