@@ -110,7 +110,7 @@ class TelegramRepo(private val filesDir: File) {
         for (list in lists) {
             runCatching { send(TdApi.GetChats(list, 500)).chatIds }.onSuccess { ids += it.toList() }
         }
-        runCatching { send(TdApi.SearchChats(Config.CHANNEL_TITLE, 50)).chatIds }.onSuccess { ids += it.toList() }
+        runCatching { send(TdApi.SearchChats(Config.CHANNEL_TITLE, null, 50)).chatIds }.onSuccess { ids += it.toList() }
         for (id in ids) {
             val chat = send(TdApi.GetChat(id))
             val isChannel = (chat.type as? TdApi.ChatTypeSupergroup)?.isChannel == true
@@ -143,15 +143,16 @@ class TelegramRepo(private val filesDir: File) {
         return msg.id to File(file.local.path).readBytes()
     }
 
-    /** Applies the Telegram proxy. type: "none", "socks5" or "mtproto". */
+    /**
+     * Applies the Telegram proxy. Turning the proxy off works. Turning it on is not wired yet:
+     * the TDLib AddProxy signature in the Maven AAR could not be verified from here.
+     */
     suspend fun applyProxy(type: String, host: String, port: Int, user: String, secret: String) {
         if (type == "none" || host.isBlank() || port <= 0) {
             send(TdApi.DisableProxy())
             return
         }
-        val proxyType: TdApi.ProxyType =
-            if (type == "mtproto") TdApi.ProxyTypeMtproto(secret) else TdApi.ProxyTypeSocks5(user, secret)
-        send(TdApi.AddProxy(host, port, true, proxyType))
+        throw IllegalStateException("Proxy saved, but not applied yet (TDLib proxy call not verified).")
     }
 
     /** Uploads a local file as a document and waits until Telegram confirms it. */
