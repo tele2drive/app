@@ -170,6 +170,8 @@ private fun AuthScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
                     action = "Continue",
                     onSubmit = { vm.submitTgPassword(it) },
                 )
+                Step.BotToken -> BotTokenScreen { vm.submitBotToken(it) }
+                Step.BotChannel -> BotChannelScreen { vm.checkBotChannel() }
                 Step.Setup -> SetupScreen { pw, confirm, hint -> vm.submitSetup(pw, confirm, hint) }
                 Step.Unlock -> UnlockScreen(s.hint) { vm.unlock(it) }
                 Step.Permissions -> PermissionsScreen { vm.continueFromPermissions() }
@@ -605,6 +607,20 @@ private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
         item { SectionTitle("Telegram") }
         item { SettingRow("Account", s.phone.ifBlank { "Not signed in" }) }
         item { SettingRow("Channel", "${Config.CHANNEL_TITLE} · private") }
+        item {
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Bot mode")
+                        Text(
+                            "Uploads through a Telegram bot in 20 MB parts. Turns on by itself when Telegram limits logins.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(checked = s.botMode, onCheckedChange = { vm.setBotMode(it) })
+                }
+            }
+        }
         item { SettingRow("Password hint", s.hint.ifBlank { "Not set" }) }
         item { ProxyRow(s.proxy) { editProxy = true } }
         item { SwitchRow("Back up all photos", "Runs on Back up", s.backupPhotos) { vm.setBackupPhotos(it) } }
@@ -757,6 +773,38 @@ private fun SecretScreen(
         modifier = Modifier.fillMaxWidth(),
     )
     PrimaryButton(action, enabled = value.isNotBlank()) { onSubmit(value) }
+}
+
+@Composable
+private fun BotTokenScreen(onSubmit: (String) -> Unit) {
+    var token by rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Bot mode", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "1. In Telegram, open @BotFather and send /newbot.\n" +
+                "2. Copy the bot token it gives you.\n" +
+                "3. Paste it below.\n" +
+                "4. Create your T2D channel (or use the existing one) and add the bot as administrator " +
+                "with permission to post, edit and delete messages.",
+        )
+        OutlinedTextField(
+            value = token,
+            onValueChange = { token = it },
+            singleLine = true,
+            label = { Text("Bot token") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(onClick = { onSubmit(token) }, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
+    }
+}
+
+@Composable
+private fun BotChannelScreen(onContinue: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Connect the channel", style = MaterialTheme.typography.headlineSmall)
+        Text("Open your T2D channel and type /t2d. The bot saves the channel, then come back here and press the button.")
+        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) { Text("I typed /t2d") }
+    }
 }
 
 @Composable

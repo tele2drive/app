@@ -15,6 +15,8 @@ data class Entry(
     val parts: List<Long>,
     val date: Long = 0,
     val thumb: Long = 0,
+    /** True while the file's parts were uploaded by the bot ("botMethod" in db.json). */
+    val bot: Boolean = false,
 )
 
 /**
@@ -43,6 +45,7 @@ class Db(
                     .put("size", e.size)
                     .put("date", e.date)
                     .put("thumb", e.thumb)
+                    .put("botMethod", e.bot)
                     .put("parts", JSONArray(e.parts))
             )
         }
@@ -84,6 +87,7 @@ class Db(
                     parts = (0 until pa.length()).map { pa.getLong(it) },
                     date = j.optLong("date", 0),
                     thumb = j.optLong("thumb", 0),
+                    bot = j.optBoolean("botMethod", false),
                 )
             }
             return Db(h.salt, h.pwdHash, h.hint, list)

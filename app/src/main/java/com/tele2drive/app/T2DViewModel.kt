@@ -48,7 +48,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-enum class Step { Loading, Phone, Code, TgPassword, Setup, Unlock, Permissions, Home }
+enum class Step { Loading, Phone, Code, TgPassword, BotToken, BotChannel, Setup, Unlock, Permissions, Home }
 
 /** One upload or download shown in the Transfers tab. */
 data class Transfer(
@@ -100,6 +100,7 @@ data class UiState(
     val ftpPass: String = "",
     val ftpAddress: String = "",
     val ftpStatus: String = "Off",
+    val botMode: Boolean = false,
 )
 
 class T2DViewModel(app: Application) : AndroidViewModel(app) {
@@ -108,7 +109,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     private val thumbDir = File(app.cacheDir, "thumbs").apply { mkdirs() }
     private val ftpCache = File(app.cacheDir, "ftp-cache").apply { mkdirs() }
     private val prefs = PrefsStore(app)
-    private val tg = TelegramRepo(app.filesDir)
+    private var botMode = prefs.getBool("bot_mode", false)
+    private var tg = TelegramRepo(app.filesDir, if (botMode) "bot" else "user")
 
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -128,6 +130,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 backupPhotos = prefs.getBool("backup_photos", true),
                 backupVideos = prefs.getBool("backup_videos", true),
+                botMode = botMode,
             )
         }
         tg.start()
@@ -138,6 +141,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         applyServers()
         viewModelScope.launch { tg.auth.collect { onAuth(it) } }
         viewModelScope.launch { tg.errors.collect { post(it) } }
+        viewModelScope.launch { tg.floodWait.collect { onFloodWait(it) } }
         viewModelScope.launch { WebDavController.status.collect { st -> _ui.update { it.copy(webdavStatus = st) } } }
         viewModelScope.launch { FtpController.status.collect { st -> _ui.update { it.copy(ftpStatus = st) } } }
     }
@@ -153,11 +157,53 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     fun submitCode(code: String) = tg.submitCode(code)
     fun submitTgPassword(pw: String) = tg.submitPassword(pw)
 
+    /** Bot token from the setup screen: checked, saved, then used to log the bot in. */
+    fun submitBotToken(token: String) {
+        val t = token.trim()
+        if (!Regex("\\d+:[A-Za-z0-9_-]{30,}").matches(t)) {
+            post("That does not look like a bot token")
+            return
+        }
+        prefs.setString("bot_token", t)
+        tg.submitBotToken(t)
+    }
+
+    private fun loginBot() {
+        val t = prefs.getString("bot_token", "")
+        if (t.isBlank()) goTo(Step.BotToken, "") else tg.submitBotToken(t)
+    }
+
+    /** Called when the user says they typed /t2d in the channel. */
+    fun checkBotChannel() = launchSafe {
+        if (File(ctx.filesDir, "bot_channel_id").exists()) prepare()
+        else post("Type /t2d in the channel first")
+    }
+
+    /** The Bot mode switch in Settings. Takes effect after a restart. */
+    fun setBotMode(on: Boolean) {
+        prefs.setBool("bot_mode", on)
+        restartApp()
+    }
+
+    /** Telegram limited logins: switch to bot mode automatically and restart. */
+    private fun onFloodWait(seconds: Int) {
+        if (botMode) return
+        prefs.setBool("bot_mode", true)
+        restartApp()
+    }
+
+    private fun restartApp() {
+        val i = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: return
+        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        ctx.startActivity(i)
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
     private suspend fun onAuth(s: AuthStep) {
         when (s) {
             AuthStep.Loading -> goTo(Step.Loading, "Connecting to Telegram…")
             is AuthStep.Info -> goTo(Step.Loading, s.msg)
-            AuthStep.Phone -> goTo(Step.Phone, "")
+            AuthStep.Phone -> if (botMode) loginBot() else goTo(Step.Phone, "")
             AuthStep.Code -> goTo(Step.Code, "")
             AuthStep.Password -> goTo(Step.TgPassword, "")
             AuthStep.Ready -> launchSafe { prepare() }
@@ -168,8 +214,18 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     /** After login: find or create the T2D channel, then choose setup or unlock. */
     private suspend fun prepare() {
         _ui.update { it.copy(phone = prefs.phone()) }
-        goTo(Step.Loading, "Finding your T2D channel…")
-        chatId = tg.findOrCreateChannel()
+        if (botMode) {
+            // Bot mode: the channel id is saved when the user types /t2d in it.
+            val saved = File(ctx.filesDir, "bot_channel_id").takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
+            if (saved == null) {
+                goTo(Step.BotChannel, "")
+                return
+            }
+            chatId = saved
+        } else {
+            goTo(Step.Loading, "Finding your T2D channel…")
+            chatId = tg.findOrCreateChannel()
+        }
         pinned = tg.readPinnedDb(chatId)?.let { it }
         val p = pinned
         if (p == null) {
@@ -213,6 +269,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         val mk = Crypto.metaKey(pw, h.salt)
         db = Db.decode(work, mk, p.second)
         metaKey = mk
+        db?.let { d -> if (!botMode) launchSafe { mergeBotEntries(d, mk) } }
         SecureStore.save(prefs, pw)
         goTo(Step.Permissions, "")
     }
@@ -319,7 +376,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val parts = backupOne(item, mk, tid)
                     val thumb = runCatching { previewFor(item.uri, mk) }.getOrDefault(0L)
-                    d.entries.add(Entry(item.id, item.name, item.mime, item.size, parts, item.date, thumb))
+                    d.entries.add(Entry(item.id, item.name, item.mime, item.size, parts, item.date, thumb, botMode))
                     saveDb(d)
                     inFlight.clear()
                     finishTransfer(tid)
@@ -367,7 +424,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
             val item = byId[e.mediaId] ?: continue // original already deleted from the phone
             val tid = runCatching { previewFor(item.uri, key) }.getOrDefault(0L)
             if (tid != 0L) {
-                d.entries[idx] = Entry(e.mediaId, e.name, e.mime, e.size, e.parts, e.date, tid)
+                d.entries[idx] = e.copy(thumb = tid)
                 changed++
                 if (changed % 20 == 0) saveDb(d)
             }
@@ -382,7 +439,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     /** Encrypts an open file descriptor into parts, uploads them, and returns the message ids. */
     private suspend fun uploadFd(fd: Int, key: ByteArray, tid: Long): List<Long> {
         val prefix = File(work, randomName()).path
-        val count = NativeCore.encryptFdToParts(key, fd, prefix, Config.UPLOAD_PART_BYTES)
+        val count = NativeCore.encryptFdToParts(key, fd, prefix, partBytes())
         val finished = AtomicInteger(0)
         val gate = Semaphore(UPLOAD_PARALLELISM)
         try {
@@ -492,6 +549,79 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun partBytes(): Long = if (botMode) Config.BOT_PART_BYTES else Config.UPLOAD_PART_BYTES
+
+    /**
+     * Bot entries are merged by the user account: download the bot parts, join them, cut the
+     * encrypted stream into 1.99 GB parts, upload those as the user, then delete the bot messages.
+     */
+    private suspend fun mergeBotEntries(d: Db, key: ByteArray) {
+        for (idx in d.entries.indices) {
+            val e = d.entries[idx]
+            if (!e.bot || e.parts.isEmpty()) continue
+            post("Merging ${e.name} into large parts…")
+            val prefix = File(work, randomName()).path
+            val joined = File(work, randomName())
+            val newParts = mutableListOf<Long>()
+            try {
+                e.parts.forEachIndexed { i, msgId ->
+                    val (fileId, src) = tg.downloadDocument(chatId, msgId)
+                    src.copyTo(File("$prefix.%03d".format(i + 1)), overwrite = true)
+                    tg.releaseFile(fileId)
+                }
+                NativeCore.concatParts(prefix, e.parts.size, joined.path)
+                for (f in splitFile(joined, Config.PART_BYTES, File(work, randomName()).path)) {
+                    try {
+                        newParts += tg.sendFile(chatId, f.path)
+                    } finally {
+                        f.delete()
+                    }
+                }
+            } catch (ex: Exception) {
+                // Keep the bot version; remove what the user account uploaded so far.
+                runCatching { tg.deleteMessages(chatId, newParts.toLongArray()) }
+                post("Merge of ${e.name} waits: ${ex.message ?: "error"}")
+                continue
+            } finally {
+                joined.delete()
+                for (i in 1..e.parts.size) File("$prefix.%03d".format(i)).delete()
+            }
+            // Only once every new part is in place: switch the entry, then remove the bot messages.
+            d.entries[idx] = e.copy(parts = newParts, bot = false)
+            saveDb(d)
+            runCatching { tg.deleteMessages(chatId, e.parts.toLongArray()) }
+            _ui.update { it.copy(archive = d.entries.toList(), status = "Merged ${e.name}") }
+        }
+    }
+
+    /** Cuts [src] into consecutive slices of at most [partBytes]. Joining them in order gives [src] back. */
+    private fun splitFile(src: File, partBytes: Long, prefix: String): List<File> {
+        val out = mutableListOf<File>()
+        val buf = ByteArray(1 shl 20)
+        src.inputStream().use { input ->
+            var idx = 0
+            while (true) {
+                val f = File("$prefix.%03d".format(++idx))
+                var written = 0L
+                f.outputStream().use { o ->
+                    while (written < partBytes) {
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), partBytes - written).toInt())
+                        if (n < 0) break
+                        o.write(buf, 0, n)
+                        written += n
+                    }
+                }
+                if (written == 0L) {
+                    f.delete()
+                    break
+                }
+                out += f
+                if (written < partBytes) break
+            }
+        }
+        return out
+    }
+
     // ---------- FTP bridge: called from the Rust FTP server on its own thread ----------
 
     /**
@@ -560,7 +690,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 val mime = android.webkit.MimeTypeMap.getSingleton()
                     .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
                 // Negative id: never collides with MediaStore ids, which are positive.
-                d.entries.add(Entry(-System.nanoTime(), name, mime, f.length(), parts, System.currentTimeMillis() / 1000, 0))
+                d.entries.add(Entry(-System.nanoTime(), name, mime, f.length(), parts, System.currentTimeMillis() / 1000, 0, botMode))
                 saveDb(d)
                 _ui.update { it.copy(archive = d.entries.toList(), status = "Uploaded $name over FTP") }
                 ""

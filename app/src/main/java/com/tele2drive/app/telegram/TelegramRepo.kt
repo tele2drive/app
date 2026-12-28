@@ -36,7 +36,7 @@ sealed interface AuthStep {
  * Thin wrapper over TDLib (Telegram's official client library).
  * Everything here is "one user's account, one private channel".
  */
-class TelegramRepo(private val filesDir: File) {
+class TelegramRepo(private val filesDir: File, private val slot: String = "user") {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var client: Client? = null
     private val pendingSends = ConcurrentHashMap<Long, CompletableDeferred<Long>>()
@@ -46,6 +46,10 @@ class TelegramRepo(private val filesDir: File) {
 
     private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val errors: SharedFlow<String> = _errors.asSharedFlow()
+
+    /** Telegram asked us to wait this many seconds before another login code (FloodWait). */
+    private val _floodWait = MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    val floodWait: SharedFlow<Int> = _floodWait.asSharedFlow()
 
     fun start() {
         if (client != null) return
@@ -57,7 +61,35 @@ class TelegramRepo(private val filesDir: File) {
 
     fun submitPhone(phone: String) = io {
         // Telegram normally answers in a second or two. If it does not, say so instead of hanging.
-        withTimeout(20_000) { send(TdApi.SetAuthenticationPhoneNumber(phone, null)) }
+        try {
+            withTimeout(20_000) { send(TdApi.SetAuthenticationPhoneNumber(phone, null)) }
+        } catch (e: Exception) {
+            val m = e.message ?: ""
+            if (m.startsWith("Too Many Requests")) {
+                _floodWait.tryEmit(Regex("\\d+").find(m)?.value?.toIntOrNull() ?: 0)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    /** Logs the bot in with its token. TDLib then goes straight to Ready. */
+    fun submitBotToken(token: String) = io { send(TdApi.CheckAuthenticationBotToken(token)) }
+
+    /** Bot only: a "/t2d" message in the channel saves the channel id so the bot can work there. */
+    private fun onNewMessage(m: TdApi.Message) {
+        if (slot != "bot") return
+        val text = (m.content as? TdApi.MessageText)?.text?.text?.trim() ?: return
+        if (!text.startsWith("/t2d")) return
+        File(filesDir, "bot_channel_id").writeText(m.chatId.toString())
+        io {
+            send(
+                TdApi.SendMessage(
+                    m.chatId, 0L, 0L, null, null,
+                    TdApi.InputMessageText(TdApi.FormattedText("Connected. Return to Tele2Drive.", null), false, false),
+                )
+            )
+        }
     }
     fun submitCode(code: String) = io { send(TdApi.CheckAuthenticationCode(code)) }
     fun submitPassword(pw: String) = io { send(TdApi.CheckAuthenticationPassword(pw)) }
@@ -81,6 +113,7 @@ class TelegramRepo(private val filesDir: File) {
                     _auth.value = AuthStep.Info("Closing Telegram session…")
                 else -> _errors.tryEmit("Unexpected Telegram login step: ${obj.authorizationState.javaClass.simpleName}")
             }
+            is TdApi.UpdateNewMessage -> onNewMessage(obj.message)
             is TdApi.UpdateMessageSendSucceeded ->
                 pendingSends.remove(obj.oldMessageId)?.complete(obj.message.id)
             is TdApi.UpdateMessageSendFailed ->
@@ -91,8 +124,9 @@ class TelegramRepo(private val filesDir: File) {
 
     private fun tdParams() = TdApi.SetTdlibParameters().apply {
         useTestDc = false
-        databaseDirectory = File(filesDir, "tdlib-db").path
-        filesDirectory = File(filesDir, "tdlib-files").path
+        // The user account keeps its original database; the bot gets its own, so both can exist.
+        databaseDirectory = File(filesDir, if (slot == "user") "tdlib-db" else "tdlib-db-$slot").path
+        filesDirectory = File(filesDir, if (slot == "user") "tdlib-files" else "tdlib-files-$slot").path
         useFileDatabase = true
         useChatInfoDatabase = true
         useMessageDatabase = true
