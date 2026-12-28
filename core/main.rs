@@ -20,6 +20,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::io::FromRawFd;
 
+mod servers;
+
 const MAGIC: &[u8; 4] = b"T2D1";
 const FRAME: usize = 1 << 20;
 
@@ -316,4 +318,53 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_concatParts(
     if let Err(m) = res {
         throw(&mut env, m);
     }
+}
+
+fn js(env: &mut JNIEnv, s: &JString) -> String {
+    jstr(env, s).unwrap_or_default()
+}
+
+fn status_str(env: &mut JNIEnv, r: Result<(), String>) -> jni::sys::jstring {
+    let msg = r.err().unwrap_or_default();
+    match env.new_string(msg) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Returns "" on success, or the error message (for example, the port could not be bound).
+#[no_mangle]
+pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_startWebDav(
+    mut env: JNIEnv,
+    _class: JClass,
+    root: JString,
+    port: jint,
+    user: JString,
+    pass: JString,
+) -> jni::sys::jstring {
+    let r = servers::start_webdav(&js(&mut env, &root), port as u16, &js(&mut env, &user), &js(&mut env, &pass));
+    status_str(&mut env, r)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_stopWebDav(_env: JNIEnv, _class: JClass) {
+    servers::stop_webdav();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_startFtp(
+    mut env: JNIEnv,
+    _class: JClass,
+    root: JString,
+    port: jint,
+    user: JString,
+    pass: JString,
+) -> jni::sys::jstring {
+    let r = servers::start_ftp(&js(&mut env, &root), port as u16, &js(&mut env, &user), &js(&mut env, &pass));
+    status_str(&mut env, r)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_stopFtp(_env: JNIEnv, _class: JClass) {
+    servers::stop_ftp();
 }

@@ -536,7 +536,6 @@ private fun TransferRow(t: Transfer) {
 @Composable
 private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
     val ctx = LocalContext.current
-    val mediaL = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
     var editProxy by remember { mutableStateOf(false) }
     if (editProxy) {
         ProxyDialog(s.proxy, onSave = { vm.saveProxy(it); editProxy = false }, onDismiss = { editProxy = false })
@@ -545,59 +544,30 @@ private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item {
-            Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(
-                    Modifier.size(72.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        s.phone.takeLast(1).ifBlank { "T" },
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(s.phone.ifBlank { "Account" }, style = MaterialTheme.typography.titleMedium)
-                Text("Connected to Telegram", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        item { SectionTitle("Backup") }
-        item { SwitchRow("Back up all photos", "Runs when the app opens and on Back up", s.backupPhotos) { vm.setBackupPhotos(it) } }
-        item { SwitchRow("Back up all videos", "Runs when the app opens and on Back up", s.backupVideos) { vm.setBackupVideos(it) } }
-        item { SwitchRow("Remove originals after upload", "Asks for confirmation when you turn it on", s.removeOriginals) { vm.setRemoveOriginals(it) } }
-        item { SectionTitle("Vault") }
-        item { SettingRow("Telegram channel", "${Config.CHANNEL_TITLE} · private") }
+        item { SectionTitle("Telegram") }
+        item { SettingRow("Account", s.phone.ifBlank { "Not signed in" }) }
+        item { SettingRow("Channel", "${Config.CHANNEL_TITLE} · private") }
         item { SettingRow("Password hint", s.hint.ifBlank { "Not set" }) }
-        item { SectionTitle("Connection") }
         item { ProxyRow(s.proxy) { editProxy = true } }
-        item { SectionTitle("File server (WebDAV)") }
+        item { SwitchRow("Back up all photos", "Runs on Back up", s.backupPhotos) { vm.setBackupPhotos(it) } }
+        item { SwitchRow("Back up all videos", "Runs on Back up", s.backupVideos) { vm.setBackupVideos(it) } }
+        item { SwitchRow("Remove originals after upload", "Asks for confirmation when you turn it on", s.removeOriginals) { vm.setRemoveOriginals(it) } }
+        item { SectionTitle("Files") }
+        item { PermRow("All files access", "Needed by WebDAV and FTP to reach your files", perms.allFiles) { openAllFilesSettings(ctx) } }
+        item { SectionTitle("WebDAV") }
         item {
-            SwitchRow("Share files over WebDAV", "Lets file managers on your Wi-Fi browse, upload and delete files. Login required.", s.webdavOn) { vm.setWebDav(it) }
+            ServerEditor(
+                on = s.webdavOn, port = s.webdavPort, pass = s.webdavPass, status = s.webdavStatus, address = s.webdavAddress,
+                onToggle = { vm.setWebDav(it) }, onSave = { port, pass -> vm.saveWebDav(port, pass) },
+            )
         }
-        if (s.webdavOn) {
-            item { SettingRow("Status", s.webdavStatus) }
-            item { SettingRow("Address", s.webdavAddress) }
-            item { SettingRow("Username", s.webdavUser) }
-            item { SettingRow("Password", s.webdavPass) }
-            item {
-                OutlinedButton(onClick = { vm.regenerateWebDavPassword() }, modifier = Modifier.fillMaxWidth()) {
-                    Text("New password")
-                }
-            }
-        }
-        item { SectionTitle("Permissions") }
+        item { SectionTitle("FTP") }
         item {
-            PermRow("Photos & videos", "Needed for backup", perms.media) { mediaL.launch(MediaPerms.required()) }
+            ServerEditor(
+                on = s.ftpOn, port = s.ftpPort, pass = s.ftpPass, status = s.ftpStatus, address = s.ftpAddress,
+                onToggle = { vm.setFtp(it) }, onSave = { port, pass -> vm.saveFtp(port, pass) },
+            )
         }
-        item {
-            PermRow("Unrestricted battery", "Stops Android from pausing backups", perms.battery) { openBatterySettings(ctx) }
-        }
-        item {
-            PermRow("All files access", "Used by the WebDAV file server", perms.allFiles) { openAllFilesSettings(ctx) }
-        }
-        item { SectionTitle("About") }
-        item { SettingRow("Version", "0.1.0") }
     }
 }
 
@@ -924,4 +894,42 @@ private fun ProxyDialog(cfg: ProxyCfg, onSave: (ProxyCfg) -> Unit, onDismiss: ()
         },
         dismissButton = { OutlinedButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+@Composable
+private fun ServerEditor(
+    on: Boolean,
+    port: Int,
+    pass: String,
+    status: String,
+    address: String,
+    onToggle: (Boolean) -> Unit,
+    onSave: (Int, String) -> Unit,
+) {
+    var portText by remember(port) { mutableStateOf(port.toString()) }
+    var passText by remember(pass) { mutableStateOf(pass) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SwitchRow("Turn on", status, on, onToggle)
+        if (on) {
+            SettingRow("Address", address)
+        }
+        OutlinedTextField(
+            value = portText,
+            onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+            label = { Text("Port (1024–65535)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = passText,
+            onValueChange = { passText = it },
+            label = { Text("Password (at least 4 characters)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(onClick = { onSave(portText.toIntOrNull() ?: 0, passText.trim()) }, modifier = Modifier.fillMaxWidth()) {
+            Text("Save")
+        }
+    }
 }

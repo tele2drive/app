@@ -11,7 +11,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.tele2drive.app.PrefsStore
 
-/** Keeps the WebDAV server alive in the background as a foreground service. */
+/** Runs the WebDAV and FTP servers as a foreground service, so Android does not kill them in the background. */
 class WebDavService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -25,38 +25,57 @@ class WebDavService : Service() {
             startForeground(NOTIF_ID, n)
         }
         val prefs = PrefsStore(this)
-        val user = prefs.getString("webdav_user", "tele2drive")
-        val pass = prefs.getString("webdav_pass", "")
-        return try {
-            WebDavController.stop() // restart cleanly, so a new password takes effect
-            WebDavController.start(PORT, user, pass)
-            START_STICKY
-        } catch (_: Exception) {
-            stopSelf()
-            START_NOT_STICKY
+        val user = "tele2drive"
+
+        if (prefs.getBool("webdav_on", true)) {
+            val port = prefs.getString("webdav_port", "8080").toIntOrNull() ?: 8080
+            try {
+                WebDavController.start(port, user, prefs.getString("webdav_pass", ""))
+            } catch (_: Exception) {
+                // WebDavController.status shows the reason in Settings
+            }
+        } else {
+            WebDavController.stop()
         }
+
+        if (prefs.getBool("ftp_on", false)) {
+            val port = prefs.getString("ftp_port", "2121").toIntOrNull() ?: 2121
+            try {
+                FtpController.start(port, user, prefs.getString("ftp_pass", ""))
+            } catch (_: Exception) {
+                // FtpController.status shows the reason in Settings
+            }
+        } else {
+            FtpController.stop()
+        }
+
+        if (!WebDavController.running && !FtpController.running) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
     }
 
     override fun onDestroy() {
         WebDavController.stop()
+        FtpController.stop()
         super.onDestroy()
     }
 
     private fun createChannel() {
-        val ch = NotificationChannel(CHANNEL_ID, "File server", NotificationManager.IMPORTANCE_LOW)
+        val ch = NotificationChannel(CHANNEL_ID, "File servers", NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
     }
 
     private fun notification(): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("Tele2Drive file server is running")
-            .setContentText("WebDAV on port $PORT")
+            .setContentTitle("Tele2Drive file servers are running")
+            .setContentText("WebDAV and FTP, see Settings for ports")
             .setOngoing(true)
             .build()
 
     companion object {
-        const val PORT = 8080
         private const val CHANNEL_ID = "webdav"
         private const val NOTIF_ID = 42
     }

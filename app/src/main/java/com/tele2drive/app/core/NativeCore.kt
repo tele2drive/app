@@ -11,4 +11,11 @@ object NativeCore {
     /** Consumes [fd] (detached ParcelFileDescriptor). Writes prefix.001, prefix.002, ... Returns count. */
     @JvmStatic external fun encryptFdToParts(key: ByteArray, fd: Int, prefix: String, partBytes: Long): Int
     @JvmStatic external fun concatParts(prefix: String, count: Int, output: String)
+
+    /** Starts WebDAV over [root]. Returns "" on success, otherwise the error (for example, the port is taken). */
+    @JvmStatic external fun startWebDav(root: String, port: Int, user: String, pass: String): String
+    @JvmStatic external fun stopWebDav()
+    /** Starts FTP (passive mode) over [root]. Returns "" on success, otherwise the error. */
+    @JvmStatic external fun startFtp(root: String, port: Int, user: String, pass: String): String
+    @JvmStatic external fun stopFtp()
 }

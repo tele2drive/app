@@ -15,8 +15,8 @@ import com.tele2drive.app.media.MediaPerms
 import com.tele2drive.app.media.MediaScan
 import com.tele2drive.app.media.Perms
 import android.content.Intent
-import com.tele2drive.app.vault.SecureStore
 import com.tele2drive.app.webdav.WebDavController
+import com.tele2drive.app.webdav.FtpController
 import com.tele2drive.app.webdav.WebDavService
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -83,6 +83,12 @@ data class UiState(
     val proxy: ProxyCfg = ProxyCfg(),
     val stopping: Boolean = false,
     val webdavStatus: String = "Off",
+    val webdavPort: Int = 8080,
+    val ftpOn: Boolean = false,
+    val ftpPort: Int = 2121,
+    val ftpPass: String = "",
+    val ftpAddress: String = "",
+    val ftpStatus: String = "Off",
 )
 
 class T2DViewModel(app: Application) : AndroidViewModel(app) {
@@ -115,10 +121,13 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         tg.start()
         _ui.update { it.copy(proxy = loadProxy()) }
         applyProxy(loadProxy())
-        if (prefs.getBool("webdav_on", false)) startWebDav()
+        ensureServerPasswords()
+        refreshServerUi()
+        applyServers()
         viewModelScope.launch { tg.auth.collect { onAuth(it) } }
         viewModelScope.launch { tg.errors.collect { post(it) } }
         viewModelScope.launch { WebDavController.status.collect { st -> _ui.update { it.copy(webdavStatus = st) } } }
+        viewModelScope.launch { FtpController.status.collect { st -> _ui.update { it.copy(ftpStatus = st) } } }
     }
 
     // ---------- login ----------
@@ -476,47 +485,77 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         })
     }
 
-    // ---------- WebDAV file server ----------
+    // ---------- servers: WebDAV + FTP ----------
 
-    fun setWebDav(on: Boolean) {
-        prefs.setBool("webdav_on", on)
-        if (on) {
-            startWebDav()
-        } else {
-            ctx.stopService(Intent(ctx, WebDavService::class.java))
-            _ui.update { it.copy(webdavOn = false, webdavAddress = "") }
+    private fun ensureServerPasswords() {
+        if (prefs.getString("webdav_pass", "").isBlank()) prefs.setString("webdav_pass", randomPass())
+        if (prefs.getString("ftp_pass", "").isBlank()) prefs.setString("ftp_pass", randomPass())
+    }
+
+    /** Copies the saved server settings into the UI state. */
+    private fun refreshServerUi() {
+        val host = WebDavController.lanAddress() ?: "phone-ip"
+        val wPort = prefs.getString("webdav_port", "8080").toIntOrNull() ?: 8080
+        val fPort = prefs.getString("ftp_port", "2121").toIntOrNull() ?: 2121
+        _ui.update {
+            it.copy(
+                webdavOn = prefs.getBool("webdav_on", true),
+                webdavUser = "tele2drive",
+                webdavPass = prefs.getString("webdav_pass", ""),
+                webdavPort = wPort,
+                webdavAddress = "http://$host:$wPort/",
+                ftpOn = prefs.getBool("ftp_on", false),
+                ftpPass = prefs.getString("ftp_pass", ""),
+                ftpPort = fPort,
+                ftpAddress = "ftp://$host:$fPort",
+            )
         }
     }
 
-    /** Stores a new password. The service restarts with it if it is running. */
-    fun regenerateWebDavPassword() {
-        prefs.setString("webdav_pass", randomPass())
-        if (_ui.value.webdavOn) startWebDav()
-    }
-
-    /** Runs the server inside a foreground service, so Android does not kill it in the background. */
-    private fun startWebDav() {
-        if (!Perms.allFiles()) {
-            prefs.setBool("webdav_on", false)
-            _ui.update { it.copy(webdavOn = false) }
-            post("Allow all files access first (Settings → Permissions)")
+    /** Starts, restarts or stops the foreground service that runs the servers that are switched on. */
+    private fun applyServers() {
+        val wanted = prefs.getBool("webdav_on", true) || prefs.getBool("ftp_on", false)
+        if (!wanted) {
+            ctx.stopService(Intent(ctx, WebDavService::class.java))
             return
         }
-        val user = prefs.getString("webdav_user", "tele2drive")
-        val pass = prefs.getString("webdav_pass", "").ifBlank { randomPass().also { prefs.setString("webdav_pass", it) } }
-        prefs.setString("webdav_user", user)
+        if (!Perms.allFiles()) post("Allow all files access in Settings so WebDAV and FTP can reach your files")
         try {
             ctx.startForegroundService(Intent(ctx, WebDavService::class.java))
         } catch (e: Exception) {
-            prefs.setBool("webdav_on", false)
-            _ui.update { it.copy(webdavOn = false) }
-            post("File server failed to start: ${e.message ?: "unknown error"}")
+            post("Servers failed to start: ${e.message ?: "unknown error"}")
+        }
+    }
+
+    fun setWebDav(on: Boolean) {
+        prefs.setBool("webdav_on", on)
+        applyServers()
+        refreshServerUi()
+    }
+
+    fun setFtp(on: Boolean) {
+        prefs.setBool("ftp_on", on)
+        applyServers()
+        refreshServerUi()
+    }
+
+    fun saveWebDav(port: Int, pass: String) = saveServer("webdav", port, pass)
+
+    fun saveFtp(port: Int, pass: String) = saveServer("ftp", port, pass)
+
+    private fun saveServer(name: String, port: Int, pass: String) {
+        if (port !in 1024..65535) {
+            post("Port must be between 1024 and 65535")
             return
         }
-        val host = WebDavController.lanAddress() ?: "phone-ip"
-        _ui.update {
-            it.copy(webdavOn = true, webdavUser = user, webdavPass = pass, webdavAddress = "http://$host:$WEBDAV_PORT/")
+        if (pass.length < 4) {
+            post("Password must be at least 4 characters")
+            return
         }
+        prefs.setString("${name}_port", port.toString())
+        prefs.setString("${name}_pass", pass)
+        applyServers()
+        refreshServerUi()
     }
 
     private fun randomPass(): String {
@@ -555,10 +594,13 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun randomName(): String = ByteArray(12).also { SecureRandom().nextBytes(it) }.toHex()
 
-    private fun goTo(step: Step, status: String) =
+    private fun goTo(step: Step, status: String) {
         _ui.update { it.copy(step = step, status = status, error = null) }
+    }
 
-    private fun post(msg: String) = _ui.update { it.copy(error = msg) }
+    private fun post(msg: String) {
+        _ui.update { it.copy(error = msg) }
+    }
 
     private fun launchSafe(block: suspend () -> Unit): Job =
         viewModelScope.launch(Dispatchers.IO) {
