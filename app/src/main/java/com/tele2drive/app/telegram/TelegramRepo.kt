@@ -151,10 +151,11 @@ class TelegramRepo(private val filesDir: File) {
      * other posts never hide db.json (which previously caused a second db.json).
      */
     suspend fun readPinnedDb(chatId: Long): Pair<Long, ByteArray>? {
-        // Fast path: db.json is the pinned message, so fetch just that one message.
-        val pinnedId = runCatching { send(TdApi.GetChat(chatId)).pinnedMessageId }.getOrDefault(0L)
-        if (pinnedId != 0L) {
-            val msg = runCatching { send(TdApi.GetMessage(chatId, pinnedId)) }.getOrNull()
+        // Fast path: remember db.json's message id, and fetch just that one message.
+        val idFile = File(filesDir, "db_message_id")
+        val cachedId = idFile.takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
+        if (cachedId != null) {
+            val msg = runCatching { send(TdApi.GetMessage(chatId, cachedId)) }.getOrNull()
             val doc = (msg?.content as? TdApi.MessageDocument)?.document
             if (msg != null && doc?.fileName == "db.json") {
                 val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
@@ -174,6 +175,7 @@ class TelegramRepo(private val filesDir: File) {
             from = batch.last().id
         }
         val msg = found ?: return null
+        File(filesDir, "db_message_id").writeText(msg.id.toString())
         val doc = (msg.content as TdApi.MessageDocument).document
         val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
         return msg.id to File(file.local.path).readBytes()
