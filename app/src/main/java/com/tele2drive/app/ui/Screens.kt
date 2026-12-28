@@ -153,7 +153,7 @@ private fun AuthScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
         ) {
             when (s.step) {
                 Step.Loading -> LoadingScreen(s.status)
-                Step.Phone -> PhoneScreen { vm.submitPhone(it) }
+                Step.Phone -> PhoneScreen({ vm.submitPhone(it) }) { vm.setBotMode(true) }
                 Step.Code -> SecretScreen(
                     title = "Enter the code",
                     body = "Telegram sent a login code to your other devices or to your SMS.",
@@ -731,7 +731,7 @@ private fun LoadingScreen(status: String) {
 }
 
 @Composable
-private fun PhoneScreen(onSubmit: (String) -> Unit) {
+private fun PhoneScreen(onSubmit: (String) -> Unit, onUseBot: () -> Unit) {
     var phone by rememberSaveable { mutableStateOf("+") }
     Header("Log in to Telegram", "Use the phone number of the account that will own the T2D channel. Include the country code.")
     OutlinedTextField(
@@ -744,6 +744,7 @@ private fun PhoneScreen(onSubmit: (String) -> Unit) {
         modifier = Modifier.fillMaxWidth(),
     )
     PrimaryButton("Send code", enabled = phone.length > 6) { onSubmit(phone.trim()) }
+    TextButton(onClick = onUseBot, modifier = Modifier.fillMaxWidth()) { Text("Log in with a bot token instead") }
 }
 
 @Composable
