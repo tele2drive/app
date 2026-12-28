@@ -285,7 +285,7 @@ use unftp_core::auth::{AuthenticationError, Authenticator, Credentials, Principa
 
 struct Running {
     stop: oneshot::Sender<()>,
-    _thread: JoinHandle<()>,
+    thread: JoinHandle<()>,
 }
 
 static WEBDAV: Mutex<Option<Running>> = Mutex::new(None);
@@ -346,7 +346,7 @@ pub fn start_webdav(port: u16, user: &str, pass: &str) -> Result<(), String> {
             }
         });
     });
-    *WEBDAV.lock().map_err(|e| e.to_string())? = Some(Running { stop: stop_tx, _thread: thread });
+    *WEBDAV.lock().map_err(|e| e.to_string())? = Some(Running { stop: stop_tx, thread });
     Ok(())
 }
 
@@ -627,10 +627,11 @@ fn check_basic(header: &str, user: &str, pass: &str) -> bool {
 }
 
 pub fn stop_webdav() {
-    if let Ok(mut g) = WEBDAV.lock() {
-        if let Some(r) = g.take() {
-            let _ = r.stop.send(());
-        }
+    let taken = WEBDAV.lock().ok().and_then(|mut g| g.take());
+    if let Some(r) = taken {
+        let _ = r.stop.send(());
+        // Wait until the listener is closed, so the port is free for the next start.
+        let _ = r.thread.join();
     }
 }
 
@@ -676,15 +677,15 @@ pub fn start_ftp(port: u16, user: &str, pass: &str) -> Result<(), String> {
             }
         });
     });
-    *FTP.lock().map_err(|e| e.to_string())? = Some(Running { stop: stop_tx, _thread: thread });
+    *FTP.lock().map_err(|e| e.to_string())? = Some(Running { stop: stop_tx, thread });
     Ok(())
 }
 
 pub fn stop_ftp() {
-    if let Ok(mut g) = FTP.lock() {
-        if let Some(r) = g.take() {
-            let _ = r.stop.send(());
-        }
+    let taken = FTP.lock().ok().and_then(|mut g| g.take());
+    if let Some(r) = taken {
+        let _ = r.stop.send(());
+        let _ = r.thread.join();
     }
 }
 
