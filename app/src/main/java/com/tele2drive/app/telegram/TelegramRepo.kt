@@ -27,6 +27,7 @@ sealed interface AuthStep {
     object Code : AuthStep
     object Password : AuthStep
     object Ready : AuthStep
+    class Info(val msg: String) : AuthStep
     class Failed(val msg: String) : AuthStep
 }
 
@@ -66,7 +67,15 @@ class TelegramRepo(private val filesDir: File) {
                 is TdApi.AuthorizationStateWaitPassword -> _auth.value = AuthStep.Password
                 is TdApi.AuthorizationStateReady -> _auth.value = AuthStep.Ready
                 is TdApi.AuthorizationStateClosed -> _auth.value = AuthStep.Failed("Telegram session closed")
-                else -> Unit
+                is TdApi.AuthorizationStateWaitOtherDeviceConfirmation ->
+                    _auth.value = AuthStep.Info("Confirm this login in your Telegram app on another device.")
+                is TdApi.AuthorizationStateWaitRegistration ->
+                    _auth.value = AuthStep.Failed("This number has no Telegram account. Sign up in the Telegram app first.")
+                is TdApi.AuthorizationStateWaitEmailAddress, is TdApi.AuthorizationStateWaitEmailCode ->
+                    _auth.value = AuthStep.Failed("Telegram asks for an email login, which this app does not support yet.")
+                is TdApi.AuthorizationStateLoggingOut, is TdApi.AuthorizationStateClosing ->
+                    _auth.value = AuthStep.Info("Closing Telegram session…")
+                else -> _errors.tryEmit("Unexpected Telegram login step: ${obj.authorizationState.javaClass.simpleName}")
             }
             is TdApi.UpdateMessageSendSucceeded ->
                 pendingSends.remove(obj.oldMessageId)?.complete(obj.message.id)

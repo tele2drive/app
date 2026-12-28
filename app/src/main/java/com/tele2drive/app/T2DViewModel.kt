@@ -154,6 +154,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun onAuth(s: AuthStep) {
         when (s) {
             AuthStep.Loading -> goTo(Step.Loading, "Connecting to Telegram…")
+            is AuthStep.Info -> goTo(Step.Loading, s.msg)
             AuthStep.Phone -> goTo(Step.Phone, "")
             AuthStep.Code -> goTo(Step.Code, "")
             AuthStep.Password -> goTo(Step.TgPassword, "")
@@ -354,7 +355,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     /** Encrypts an open file descriptor into parts, uploads them, and returns the message ids. */
     private suspend fun uploadFd(fd: Int, key: ByteArray, tid: Long): List<Long> {
         val prefix = File(work, randomName()).path
-        val count = NativeCore.encryptFdToParts(key, fd, prefix, Config.PART_BYTES)
+        val count = NativeCore.encryptFdToParts(key, fd, prefix, Config.UPLOAD_PART_BYTES)
         val finished = AtomicInteger(0)
         val gate = Semaphore(UPLOAD_PARALLELISM)
         try {
@@ -710,7 +711,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 }
 
 private const val WEBDAV_PORT = 8080
-private const val UPLOAD_PARALLELISM = 3
+private const val UPLOAD_PARALLELISM = 4
 
 /** 1 = photo, 2 = video, 3 = other. */
 private fun kindOfMime(mime: String): Int = when {
