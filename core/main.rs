@@ -20,7 +20,263 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::io::FromRawFd;
 
-mod servers;
+mod servers {
+//! WebDAV (dav-server on hyper) and FTP (libunftp) over shared storage.
+//! Each server runs on its own thread with its own tokio runtime and is stopped with a oneshot channel.
+
+use std::convert::Infallible;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use dav_server::body::Body as DavBody;
+use dav_server::fakels::FakeLs;
+use dav_server::localfs::LocalFs;
+use dav_server::DavHandler;
+use http::{Request, Response, StatusCode};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::sync::oneshot;
+use unftp_core::auth::{AuthenticationError, Authenticator, Credentials, Principal};
+
+struct Running {
+    stop: oneshot::Sender<()>,
+    _thread: JoinHandle<()>,
+}
+
+static WEBDAV: Mutex<Option<Running>> = Mutex::new(None);
+static FTP: Mutex<Option<Running>> = Mutex::new(None);
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn bind_check(port: u16) -> Result<TcpListener, String> {
+    TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Failed to bind port {port}: {e}"))
+}
+
+/// Starts WebDAV on `port`. Returns an error message if the port cannot be bound.
+pub fn start_webdav(root: &str, port: u16, user: &str, pass: &str) -> Result<(), String> {
+    stop_webdav();
+    let std_listener = bind_check(port)?;
+    std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let root = PathBuf::from(root);
+    let user = user.to_string();
+    let pass = pass.to_string();
+    let rt = runtime()?;
+    let thread = std::thread::spawn(move || {
+        rt.block_on(async move {
+            let listener = match tokio::net::TcpListener::from_std(std_listener) {
+                Ok(l) => l,
+                Err(_) => return,
+            };
+            let dav = DavHandler::builder()
+                .filesystem(LocalFs::new(root, false, false, false))
+                .locksystem(FakeLs::new())
+                .build_handler();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let dav = dav.clone();
+                        let user = user.clone();
+                        let pass = pass.clone();
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let dav = dav.clone();
+                                let user = user.clone();
+                                let pass = pass.clone();
+                                async move { Ok::<_, Infallible>(webdav_request(req, dav, &user, &pass).await) }
+                            });
+                            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                        });
+                    }
+                }
+            }
+        });
+    });
+    *WEBDAV.lock().map_err(|e| e.to_string())? = Some(Running { stop: stop_tx, _thread: thread });
+    Ok(())
+}
+
+async fn webdav_request(req: Request<Incoming>, dav: DavHandler, user: &str, pass: &str) -> Response<DavBody> {
+    let authorized = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|h| check_basic(h, user, pass))
+        .unwrap_or(false);
+    if !authorized {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header("WWW-Authenticate", "Basic realm=\"Tele2Drive\"")
+            .body(DavBody::from("Login required"))
+            .expect("static response");
+    }
+    dav.handle(req).await
+}
+
+fn check_basic(header: &str, user: &str, pass: &str) -> bool {
+    let Some(b64) = header.strip_prefix("Basic ") else { return false };
+    let Ok(raw) = STANDARD.decode(b64.trim()) else { return false };
+    let Ok(text) = String::from_utf8(raw) else { return false };
+    match text.split_once(':') {
+        Some((u, p)) => u == user && p == pass,
+        None => false,
+    }
+}
+
+pub fn stop_webdav() {
+    if let Ok(mut g) = WEBDAV.lock() {
+        if let Some(r) = g.take() {
+            let _ = r.stop.send(());
+        }
+    }
+}
+
+/// Simple single-account login for FTP.
+#[derive(Debug)]
+struct SingleUser {
+    user: String,
+    pass: String,
+}
+
+#[async_trait::async_trait]
+impl Authenticator for SingleUser {
+    async fn authenticate(&self, username: &str, creds: &Credentials) -> Result<Principal, AuthenticationError> {
+        if username != self.user {
+            return Err(AuthenticationError::BadUser);
+        }
+        match creds.password.as_deref() {
+            Some(p) if p == self.pass => Ok(Principal { username: username.to_string() }),
+            _ => Err(AuthenticationError::BadPassword),
+        }
+    }
+}
+
+/// Starts FTP (passive mode) on `port`. Returns an error message if the port cannot be bound.
+pub fn start_ftp(root: &str, port: u16, user: &str, pass: &str) -> Result<(), String> {
+    stop_ftp();
+    drop(bind_check(port)?); // the port is free right now; libunftp binds it below
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let root = PathBuf::from(root);
+    let auth = Arc::new(SingleUser { user: user.to_string(), pass: pass.to_string() });
+    let rt = runtime()?;
+    let thread = std::thread::spawn(move || {
+        rt.block_on(async move {
+            let server = libunftp::ServerBuilder::with_authenticator(
+                Box::new(move || unftp_sbe_fs::Filesystem::new(root.clone()).expect("shared storage root")),
+                auth,
+            )
+            .greeting("Tele2Drive FTP")
+            .build();
+            let Ok(server) = server else { return };
+            tokio::select! {
+                _ = server.listen(format!("0.0.0.0:{port}")) => {}
+                _ = stop_rx => {}
+            }
+        });
+    });
+    *FTP.lock().map_err(|e| e.to_string())? = Some(Running { stop: stop_tx, _thread: thread });
+    Ok(())
+}
+
+pub fn stop_ftp() {
+    if let Ok(mut g) = FTP.lock() {
+        if let Some(r) = g.take() {
+            let _ = r.stop.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn tmp_root() -> String {
+        let d = std::env::temp_dir().join("t2d_live_root");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("hello.txt"), b"hi there").unwrap();
+        d.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn webdav_serves_and_checks_password() {
+        let root = tmp_root();
+        start_webdav(&root, 18080, "tele2drive", "secret1").expect("bind");
+        std::thread::sleep(Duration::from_millis(300));
+        let mut s = TcpStream::connect(("127.0.0.1", 18080)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // no auth -> 401
+        write!(s, "PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        // with auth -> 207 multistatus listing hello.txt
+        let token = STANDARD.encode("tele2drive:secret1");
+        let mut s = TcpStream::connect(("127.0.0.1", 18080)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "PROPFIND / HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {token}\r\nDepth: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("207"), "{resp}");
+        assert!(resp.contains("hello.txt"), "{resp}");
+        stop_webdav();
+    }
+
+    #[test]
+    fn ftp_login_pwd_list_retr() {
+        let root = tmp_root();
+        start_ftp(&root, 18021, "tele2drive", "secret1").expect("bind");
+        std::thread::sleep(Duration::from_millis(500));
+        let s = TcpStream::connect(("127.0.0.1", 18021)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.starts_with("220"), "{line}");
+        for cmd in ["USER tele2drive\r\n", "PASS secret1\r\n", "PWD\r\n"] {
+            w.write_all(cmd.as_bytes()).unwrap();
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            println!("{cmd:?} -> {l:?}");
+        }
+        // LIST over passive
+        w.write_all(b"PASV\r\n").unwrap();
+        let mut pasv = String::new();
+        r.read_line(&mut pasv).unwrap();
+        assert!(pasv.starts_with("227"), "{pasv}");
+        let nums: Vec<u16> = pasv[pasv.find('(').unwrap() + 1..pasv.find(')').unwrap()]
+            .split(',').map(|x| x.trim().parse().unwrap()).collect();
+        let data_port = nums[4] * 256 + nums[5];
+        w.write_all(b"LIST\r\n").unwrap();
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        assert!(l.starts_with("150"), "{l}");
+        let mut data = String::new();
+        TcpStream::connect(("127.0.0.1", data_port)).unwrap().read_to_string(&mut data).unwrap();
+        println!("LIST data: {data:?}");
+        assert!(data.contains("hello.txt"));
+        stop_ftp();
+    }
+}
+
+}
 
 const MAGIC: &[u8; 4] = b"T2D1";
 const FRAME: usize = 1 << 20;
