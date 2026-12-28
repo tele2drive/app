@@ -85,8 +85,8 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
         io {
             send(
                 TdApi.SendMessage(
-                    m.chatId, 0L, 0L, null, null,
-                    TdApi.InputMessageText(TdApi.FormattedText("Connected. Return to Tele2Drive.", null), false, false),
+                    m.chatId, null, null, null, null,
+                    TdApi.InputMessageText(TdApi.FormattedText("Connected. Return to Tele2Drive.", null), null, false),
                 )
             )
         }
