@@ -27,7 +27,8 @@ public final class PrefsStore {
     }
 
     public void setBool(String key, boolean value) {
-        sp.edit().putBoolean(key, value).apply();
+        // commit(), not apply(): the app may be killed right after (bot-mode restart), so write to disk now.
+        sp.edit().putBoolean(key, value).commit();
     }
 
     public String getString(String key, String def) {
@@ -35,6 +36,6 @@ public final class PrefsStore {
     }
 
     public void setString(String key, String value) {
-        sp.edit().putString(key, value).apply();
+        sp.edit().putString(key, value).commit();
     }
 }
