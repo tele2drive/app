@@ -416,11 +416,13 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     private class PartUpload(val tid: Long, val total: Long, val ids: MutableList<Long>) {
         var bytes = 0L
     }
-    private var currentUpload: PartUpload? = null
+    /** Uploads in progress, by handle: several FTP transfers can run at once, each with its own state. */
+    private val uploads = java.util.concurrent.ConcurrentHashMap<Long, PartUpload>()
+    private val nextHandle = java.util.concurrent.atomic.AtomicLong(1)
 
     /** Native side calls this when a part is finished. Uploads it, then deletes the local copy. */
-    fun uploadPartBlocking(path: String) {
-        val up = currentUpload ?: throw IllegalStateException("no upload in progress")
+    fun uploadPartBlocking(handle: Long, path: String) {
+        val up = uploads[handle] ?: throw IllegalStateException("upload is no longer running")
         val part = File(path)
         val named = File(work, randomName())   // random name: the channel never shows the original name
         if (!part.renameTo(named)) throw IllegalStateException("Cannot prepare part")
@@ -440,16 +442,17 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             val prefix = File(work, randomName()).path
             val up = PartUpload(tid, total, mutableListOf())
-            currentUpload = up
+            val handle = nextHandle.getAndIncrement()
+            uploads[handle] = up
             try {
-                NativeCore.encryptFdToParts(key, fd, prefix, partBytes())
+                NativeCore.encryptFdToParts(key, fd, prefix, partBytes(), handle) // throws on failure
                 up.ids
             } catch (ex: Exception) {
                 // Failed mid-file: remove what was already uploaded so nothing is left half-written.
                 runCatching { tg.deleteMessages(chatId, up.ids.toLongArray()) }
                 throw ex
             } finally {
-                currentUpload = null
+                uploads.remove(handle)
                 val base = File(prefix).name
                 work.listFiles { f -> f.name.startsWith("$base.") }?.forEach { it.delete() }
             }
@@ -669,17 +672,31 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     /** Encrypts a file that FTP uploaded and backs it up to the channel. Returns "" or the error. */
     /** Files received over FTP wait here until the background worker uploads them to Telegram. */
     private val ftpQueue = kotlinx.coroutines.channels.Channel<Pair<String, String>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    /** Paths already in the queue: a file is queued once, whether it came from the startup scan or from FTP. */
+    private val queuedPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun enqueue(name: String, path: String) {
+        if (queuedPaths.add(path)) ftpQueue.trySend(name to path)
+    }
 
     /** One worker, one file at a time, in the order they arrived. Survives a vault lock (waits for it). */
     private val ftpWorker = viewModelScope.launch(Dispatchers.IO) {
         // Files still queued from before a restart go first.
         File(ctx.filesDir, "ftp-queue").listFiles()?.forEach { f ->
             val name = java.net.URLDecoder.decode(f.name.substringBeforeLast('.'), "UTF-8")
-            ftpQueue.trySend(name to f.path)
+            enqueue(name, f.path)
         }
+        var sinceSave = 0
         for ((name, path) in ftpQueue) {
             while (metaKey == null || db == null) delay(1_000)
-            uploadQueued(name, path)
+            if (File(path).exists()) uploadQueued(name, path, saveIndex = false)
+            queuedPaths.remove(path)
+            sinceSave++
+            // Saving the index re-uploads db.json, so do it in batches, and once when the queue empties.
+            if (sinceSave >= 25 || queuedPaths.isEmpty()) {
+                db?.let { saveDb(it) }
+                sinceSave = 0
+            }
         }
     }
 
@@ -696,13 +713,13 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         } catch (ex: Exception) {
             return ex.message ?: "Could not queue upload"
         }
-        ftpQueue.trySend(name to dest.path)
+        enqueue(name, dest.path)
         _ui.update { it.copy(status = "Queued $name for Telegram") }
         return ""
     }
 
     /** Encrypts and uploads one queued file, then adds it to the index. */
-    private suspend fun uploadQueued(name: String, path: String) {
+    private suspend fun uploadQueued(name: String, path: String, saveIndex: Boolean = true) {
         val mk = metaKey ?: return
         val d = db ?: return
         val f = File(path)
@@ -715,8 +732,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
                 .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
             // Negative id: never collides with MediaStore ids, which are positive.
             d.entries.add(Entry(-System.nanoTime(), name, mime, f.length(), parts, System.currentTimeMillis() / 1000, 0, botMode))
-            saveDb(d)
-            _ui.update { it.copy(archive = d.entries.toList(), status = "Uploaded $name over FTP") }
+            if (saveIndex) saveDb(d)
+            _ui.update { it.copy(archive = d.entries.toList(), status = "Uploaded $name · ${queuedPaths.size} left in queue") }
         } catch (e: Exception) {
             finishTransfer(tid, e.message ?: "Upload failed")
         } finally {

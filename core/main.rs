@@ -1127,6 +1127,7 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_encryptFdToParts(
     fd: jint,
     prefix: JString,
     part_bytes: jlong,
+    handle: jlong,
 ) -> jint {
     let res: R<u32> = (|| {
         let k = env.convert_byte_array(&key).map_err(e)?;
@@ -1134,14 +1135,19 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_encryptFdToParts(
         // Each finished part is handed to Kotlin (NativeCore.onPart), which uploads and deletes it.
         let mut cb = |path: &str| -> R<()> {
             let js = env.new_string(path).map_err(e)?;
-            env.call_static_method(
-                &class,
-                "onPart",
-                "(Ljava/lang/String;)V",
-                &[jni::objects::JValue::Object(&js)],
-            )
-            .map_err(e)?;
-            Ok(())
+            // onPart returns "" on success, or an error message. It never throws into native code.
+            let ret = env
+                .call_static_method(
+                    &class,
+                    "onPart",
+                    "(JLjava/lang/String;)Ljava/lang/String;",
+                    &[jni::objects::JValue::Long(handle), jni::objects::JValue::Object(&js)],
+                )
+                .map_err(e)?
+                .l()
+                .map_err(e)?;
+            let msg: String = env.get_string(&jni::objects::JString::from(ret)).map_err(e)?.into();
+            if msg.is_empty() { Ok(()) } else { Err(msg) }
         };
         encrypt_fd_to_parts(&k, fd, &p, part_bytes as u64, &mut cb)
     })();
