@@ -1,5 +1,7 @@
 # Tele2Drive
 
+Source code: https://github.com/tele2drive/app
+
 Encrypted photo & video backup to a private Telegram channel ("T2D").
 
 ## Setup (nothing manual)

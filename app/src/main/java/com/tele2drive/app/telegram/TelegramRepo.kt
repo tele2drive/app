@@ -48,6 +48,10 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
     private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val errors: SharedFlow<String> = _errors.asSharedFlow()
 
+    /** The session ended (logged out here, or terminated from another device). Emitted once per end. */
+    private val _sessionEnded = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val sessionEnded: SharedFlow<Unit> = _sessionEnded.asSharedFlow()
+
     /** Telegram asked us to wait this many seconds before another login code (FloodWait). */
     private val _floodWait = MutableSharedFlow<Int>(extraBufferCapacity = 4)
     val floodWait: SharedFlow<Int> = _floodWait.asSharedFlow()
@@ -74,28 +78,11 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
         }
     }
 
-    /** Logs the bot in with its token. TDLib then goes straight to Ready. */
-    fun submitBotToken(token: String) = io { send(TdApi.CheckAuthenticationBotToken(token)) }
+    /** Resign: log this device out of Telegram. Ends in AuthorizationStateClosed, which restarts the app. */
+    fun logOut() = io { send(TdApi.LogOut()) }
 
-    /** Bot only: a "/t2d" message in the channel saves the channel id so the bot can work there. */
-    private fun onNewMessage(m: TdApi.Message) {
-        if (slot != "bot") return
-        val text = (m.content as? TdApi.MessageText)?.text?.text?.trim() ?: return
-        if (!text.startsWith("/t2d")) return
-        File(filesDir, "bot_channel_id").writeText(m.chatId.toString())
-        io {
-            // Bots cannot edit a user's message, so remove the command and post a ✅ that disappears.
-            runCatching { send(TdApi.DeleteMessages(m.chatId, longArrayOf(m.id), true)) }
-            val ok = send(
-                TdApi.SendMessage(
-                    m.chatId, null, null, null, null,
-                    TdApi.InputMessageText(TdApi.FormattedText("✅", null), null, false),
-                )
-            )
-            delay(4_000)
-            runCatching { send(TdApi.DeleteMessages(m.chatId, longArrayOf(ok.id), true)) }
-        }
-    }
+
+
     fun submitCode(code: String) = io { send(TdApi.CheckAuthenticationCode(code)) }
     fun submitPassword(pw: String) = io { send(TdApi.CheckAuthenticationPassword(pw)) }
 
@@ -107,7 +94,10 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
                 is TdApi.AuthorizationStateWaitCode -> _auth.value = AuthStep.Code
                 is TdApi.AuthorizationStateWaitPassword -> _auth.value = AuthStep.Password
                 is TdApi.AuthorizationStateReady -> _auth.value = AuthStep.Ready
-                is TdApi.AuthorizationStateClosed -> _auth.value = AuthStep.Failed("Telegram session closed")
+                is TdApi.AuthorizationStateClosed -> {
+                    _auth.value = AuthStep.Info("Telegram session ended. Log in again.")
+                    _sessionEnded.tryEmit(Unit)
+                }
                 is TdApi.AuthorizationStateWaitOtherDeviceConfirmation ->
                     _auth.value = AuthStep.Info("Confirm this login in your Telegram app on another device.")
                 is TdApi.AuthorizationStateWaitRegistration ->
@@ -118,7 +108,6 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
                     _auth.value = AuthStep.Info("Closing Telegram session…")
                 else -> _errors.tryEmit("Unexpected Telegram login step: ${obj.authorizationState.javaClass.simpleName}")
             }
-            is TdApi.UpdateNewMessage -> onNewMessage(obj.message)
             is TdApi.UpdateMessageSendSucceeded ->
                 pendingSends.remove(obj.oldMessageId)?.complete(obj.message.id)
             is TdApi.UpdateMessageSendFailed ->
@@ -190,16 +179,6 @@ class TelegramRepo(private val filesDir: File, private val slot: String = "user"
      * other posts never hide db.json (which previously caused a second db.json).
      */
     suspend fun readPinnedDb(chatId: Long): Pair<Long, ByteArray>? {
-        if (slot == "bot") {
-            // Bots cannot read chat history: only the saved db.json message id is used (written at setup).
-            val id = File(filesDir, "db_message_id_$slot").takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
-                ?: return null
-            val msg = runCatching { send(TdApi.GetMessage(chatId, id)) }.getOrNull() ?: return null
-            val doc = (msg.content as? TdApi.MessageDocument)?.document ?: return null
-            if (doc.fileName != "db.json") return null
-            val file = send(TdApi.DownloadFile(doc.document.id, 32, 0, 0, true))
-            return msg.id to File(file.local.path).readBytes()
-        }
         // Fast path: remember db.json's message id, and fetch just that one message.
         val idFile = File(filesDir, "db_message_id_$slot")
         val cachedId = idFile.takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()

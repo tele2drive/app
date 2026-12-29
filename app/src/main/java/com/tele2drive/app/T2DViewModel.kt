@@ -48,7 +48,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-enum class Step { Loading, Phone, Code, TgPassword, BotToken, BotChannel, Setup, Unlock, Permissions, Home }
+enum class Step { Loading, Phone, Code, TgPassword, Setup, Unlock, Permissions, Home }
 
 /** One upload or download shown in the Transfers tab. */
 data class Transfer(
@@ -109,7 +109,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     private val thumbDir = File(app.cacheDir, "thumbs").apply { mkdirs() }
     private val ftpCache = File(app.cacheDir, "ftp-cache").apply { mkdirs() }
     private val prefs = PrefsStore(app)
-    private var botMode = prefs.getBool("bot_mode", false)
+    /** Bot mode is removed: uploads always use the user account. */
+    private val botMode = false
     private var tg = TelegramRepo(app.filesDir, if (botMode) "bot" else "user")
 
     private val _ui = MutableStateFlow(UiState())
@@ -141,7 +142,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         applyServers()
         viewModelScope.launch { tg.auth.collect { onAuth(it) } }
         viewModelScope.launch { tg.errors.collect { post(it) } }
-        viewModelScope.launch { tg.floodWait.collect { onFloodWait(it) } }
+        viewModelScope.launch { tg.floodWait.collect { post("Telegram limited logins. Wait ${it / 60} min before trying again.") } }
+        viewModelScope.launch { tg.sessionEnded.collect { onSessionEnded() } }
         viewModelScope.launch { WebDavController.status.collect { st -> _ui.update { it.copy(webdavStatus = st) } } }
         viewModelScope.launch { FtpController.status.collect { st -> _ui.update { it.copy(ftpStatus = st) } } }
     }
@@ -157,40 +159,21 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     fun submitCode(code: String) = tg.submitCode(code)
     fun submitTgPassword(pw: String) = tg.submitPassword(pw)
 
-    /** Bot token from the setup screen: checked, saved, then used to log the bot in. */
-    fun submitBotToken(token: String) {
-        val t = token.trim()
-        if (!Regex("\\d+:[A-Za-z0-9_-]{30,}").matches(t)) {
-            post("That does not look like a bot token")
-            return
-        }
-        prefs.setString("bot_token", t)
-        tg.submitBotToken(t)
+
+
+
+
+
+    /** Resign button: log out of Telegram. The app restarts to the login screen. */
+    fun logOut() {
+        tg.logOut()
     }
 
-    private fun loginBot() {
-        val t = prefs.getString("bot_token", "")
-        if (t.isBlank()) goTo(Step.BotToken, "") else tg.submitBotToken(t)
-    }
-
-    /** Called when the user says they typed /t2d in the channel. */
-    fun checkBotChannel() = launchSafe {
-        if (File(ctx.filesDir, "bot_channel_id").exists()) prepare()
-        else post("Type /t2d in the channel first")
-    }
-
-    /** The Bot mode switch in Settings. Takes effect after a restart. */
-    fun setBotMode(on: Boolean) {
-        prefs.setBool("bot_mode", on)
+    /** Session ended (here or on another device): forget the bot token and start over. */
+    private fun onSessionEnded() {
         restartApp()
     }
 
-    /** Telegram limited logins: switch to bot mode automatically and restart. */
-    private fun onFloodWait(seconds: Int) {
-        if (botMode) return
-        prefs.setBool("bot_mode", true)
-        restartApp()
-    }
 
     private fun restartApp() {
         val i = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: return
@@ -203,7 +186,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         when (s) {
             AuthStep.Loading -> goTo(Step.Loading, "Connecting to Telegram…")
             is AuthStep.Info -> goTo(Step.Loading, s.msg)
-            AuthStep.Phone -> if (botMode) loginBot() else goTo(Step.Phone, "")
+            AuthStep.Phone -> goTo(Step.Phone, "")
             AuthStep.Code -> goTo(Step.Code, "")
             AuthStep.Password -> goTo(Step.TgPassword, "")
             AuthStep.Ready -> launchSafe { prepare() }
@@ -214,18 +197,8 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     /** After login: find or create the T2D channel, then choose setup or unlock. */
     private suspend fun prepare() {
         _ui.update { it.copy(phone = prefs.phone()) }
-        if (botMode) {
-            // Bot mode: the channel id is saved when the user types /t2d in it.
-            val saved = File(ctx.filesDir, "bot_channel_id").takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
-            if (saved == null) {
-                goTo(Step.BotChannel, "")
-                return
-            }
-            chatId = saved
-        } else {
-            goTo(Step.Loading, "Finding your T2D channel…")
-            chatId = tg.findOrCreateChannel()
-        }
+        goTo(Step.Loading, "Finding your T2D channel…")
+        chatId = tg.findOrCreateChannel()
         pinned = tg.readPinnedDb(chatId)?.let { it }
         val p = pinned
         if (p == null) {
@@ -270,7 +243,7 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
         val mk = Crypto.metaKey(pw, h.salt)
         db = Db.decode(work, mk, p.second)
         metaKey = mk
-        db?.let { d -> if (!botMode) launchSafe { mergeBotEntries(d, mk) } }
+        db?.let { d -> launchSafe { mergeBotEntries(d, mk) } }
         SecureStore.save(prefs, pw)
         goTo(Step.Permissions, "")
     }

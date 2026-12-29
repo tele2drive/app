@@ -21,12 +21,22 @@ android {
         buildConfigField("String", "API_HASH", "\"${System.getenv("T2D_API_HASH") ?: ""}\"")
     }
 
+    signingConfigs {
+        create("release") {
+            // Two secrets only: the keystore (base64, decoded by CI to this path) and its password.
+            // Alias "t2d" and the key password equal the store password.
+            storeFile = file("keystore/t2d-release.keystore")
+            storePassword = System.getenv("T2D_KEYSTORE_PASSWORD")
+            keyAlias = "t2d"
+            keyPassword = System.getenv("T2D_KEYSTORE_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Debug key so the APK is installable without a keystore. Replace before public release.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

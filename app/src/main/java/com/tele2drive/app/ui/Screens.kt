@@ -1,5 +1,8 @@
 package com.tele2drive.app.ui
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.platform.LocalUriHandler
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -95,7 +98,9 @@ fun AppRoot(vm: T2DViewModel) {
         RemoveOriginalsDialog(onYes = { vm.answerConsent(true) }, onNo = { vm.answerConsent(false) })
     }
 
-    if (s.step == Step.Home) MainScreen(s, vm, snack) else AuthScreen(s, vm, snack)
+    Crossfade(targetState = s.step == Step.Home, animationSpec = tween(450), label = "screen") { home ->
+        if (home) MainScreen(s, vm, snack) else AuthScreen(s, vm, snack)
+    }
 }
 
 // ---------- permissions state (refreshes when the app resumes or a request returns) ----------
@@ -153,7 +158,7 @@ private fun AuthScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
         ) {
             when (s.step) {
                 Step.Loading -> LoadingScreen(s.status)
-                Step.Phone -> PhoneScreen({ vm.submitPhone(it) }) { vm.setBotMode(true) }
+                Step.Phone -> PhoneScreen { vm.submitPhone(it) }
                 Step.Code -> SecretScreen(
                     title = "Enter the code",
                     body = "Telegram sent a login code to your other devices or to your SMS.",
@@ -170,8 +175,6 @@ private fun AuthScreen(s: UiState, vm: T2DViewModel, snack: SnackbarHostState) {
                     action = "Continue",
                     onSubmit = { vm.submitTgPassword(it) },
                 )
-                Step.BotToken -> BotTokenScreen { vm.submitBotToken(it) }
-                Step.BotChannel -> BotChannelScreen { vm.checkBotChannel() }
                 Step.Setup -> SetupScreen { pw, confirm, hint -> vm.submitSetup(pw, confirm, hint) }
                 Step.Unlock -> UnlockScreen(s.hint) { vm.unlock(it) }
                 Step.Permissions -> PermissionsScreen { vm.continueFromPermissions() }
@@ -596,6 +599,7 @@ private fun TransferRow(t: Transfer) {
 @Composable
 private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
     val ctx = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     var editProxy by remember { mutableStateOf(false) }
     if (editProxy) {
         ProxyDialog(s.proxy, onSave = { vm.saveProxy(it); editProxy = false }, onDismiss = { editProxy = false })
@@ -607,20 +611,8 @@ private fun SettingsTab(s: UiState, vm: T2DViewModel, perms: PermState) {
         item { SectionTitle("Telegram") }
         item { SettingRow("Account", s.phone.ifBlank { "Not signed in" }) }
         item { SettingRow("Channel", "${Config.CHANNEL_TITLE} · private") }
-        item {
-            ElevatedCard(Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Bot mode")
-                        Text(
-                            "Uploads through a Telegram bot in 20 MB parts. Turns on by itself when Telegram limits logins.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    Switch(checked = s.botMode, onCheckedChange = { vm.setBotMode(it) })
-                }
-            }
-        }
+        item { Button(onClick = { vm.logOut() }, modifier = Modifier.fillMaxWidth()) { Text("Log out of Telegram") } }
+        item { OutlinedButton(onClick = { uriHandler.openUri("https://github.com/tele2drive/app") }, modifier = Modifier.fillMaxWidth()) { Text("Source code on GitHub") } }
         item { SettingRow("Password hint", s.hint.ifBlank { "Not set" }) }
         item { ProxyRow(s.proxy) { editProxy = true } }
         item { SwitchRow("Back up all photos", "Runs on Back up", s.backupPhotos) { vm.setBackupPhotos(it) } }
@@ -731,7 +723,7 @@ private fun LoadingScreen(status: String) {
 }
 
 @Composable
-private fun PhoneScreen(onSubmit: (String) -> Unit, onUseBot: () -> Unit) {
+private fun PhoneScreen(onSubmit: (String) -> Unit) {
     var phone by rememberSaveable { mutableStateOf("+") }
     Header("Log in to Telegram", "Use the phone number of the account that will own the T2D channel. Include the country code.")
     OutlinedTextField(
@@ -744,7 +736,6 @@ private fun PhoneScreen(onSubmit: (String) -> Unit, onUseBot: () -> Unit) {
         modifier = Modifier.fillMaxWidth(),
     )
     PrimaryButton("Send code", enabled = phone.length > 6) { onSubmit(phone.trim()) }
-    TextButton(onClick = onUseBot, modifier = Modifier.fillMaxWidth()) { Text("Log in with a bot token instead") }
 }
 
 @Composable
@@ -776,37 +767,7 @@ private fun SecretScreen(
     PrimaryButton(action, enabled = value.isNotBlank()) { onSubmit(value) }
 }
 
-@Composable
-private fun BotTokenScreen(onSubmit: (String) -> Unit) {
-    var token by rememberSaveable { mutableStateOf("") }
-    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Bot mode", style = MaterialTheme.typography.headlineSmall)
-        Text(
-            "1. In Telegram, open @BotFather and send /newbot.\n" +
-                "2. Copy the bot token it gives you.\n" +
-                "3. Paste it below.\n" +
-                "4. Create your T2D channel (or use the existing one) and add the bot as administrator " +
-                "with permission to post, edit and delete messages.",
-        )
-        OutlinedTextField(
-            value = token,
-            onValueChange = { token = it },
-            singleLine = true,
-            label = { Text("Bot token") },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Button(onClick = { onSubmit(token) }, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
-    }
-}
 
-@Composable
-private fun BotChannelScreen(onContinue: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Connect the channel", style = MaterialTheme.typography.headlineSmall)
-        Text("Open your T2D channel and type /t2d. The bot saves the channel, then come back here and press the button.")
-        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) { Text("I typed /t2d") }
-    }
-}
 
 @Composable
 private fun SetupScreen(onSubmit: (String, String, String) -> Unit) {
