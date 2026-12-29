@@ -7,3 +7,7 @@ app/src/main/jniLibs/
 core/target/
 .idea/
 .DS_Store
+
+# release signing key: never commit
+app/keystore/
+*.keystore
