@@ -315,7 +315,18 @@ mod servers {
         }
 
         async fn cwd<P: AsRef<Path> + Send + Debug>(&self, _user: &U, path: P) -> SResult<()> {
-            if leaf(path.as_ref()).is_empty() { Ok(()) } else { Err(not_found()) }
+            // Any folder that exists in the archive can be entered (folder = files under its path, or an empty marker).
+            let key = ftp_key(path.as_ref());
+            if key.is_empty() {
+                return Ok(());
+            }
+            let entries = archive_entries().await?;
+            let prefix = format!("{key}/");
+            if entries.iter().any(|e| e.name.starts_with(prefix.as_str()) || (e.name == key && e.dir)) {
+                Ok(())
+            } else {
+                Err(not_found())
+            }
         }
     }
 use std::convert::Infallible;
