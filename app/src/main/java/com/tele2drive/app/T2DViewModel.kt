@@ -34,11 +34,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.SecureRandom
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -408,36 +410,50 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Encrypts the file into parts, uploads up to UPLOAD_PARALLELISM parts at once, then deletes local copies. */
     private suspend fun backupOne(item: MediaItem, key: ByteArray, tid: Long): List<Long> =
-        uploadFd(MediaScan.openFd(ctx, item.uri), key, tid)
+        uploadFd(MediaScan.openFd(ctx, item.uri), key, tid, item.size)
 
-    /** Encrypts an open file descriptor into parts, uploads them, and returns the message ids. */
-    private suspend fun uploadFd(fd: Int, key: ByteArray, tid: Long): List<Long> {
-        val prefix = File(work, randomName()).path
-        val count = NativeCore.encryptFdToParts(key, fd, prefix, partBytes())
-        val finished = AtomicInteger(0)
-        val gate = Semaphore(UPLOAD_PARALLELISM)
-        try {
-            return coroutineScope {
-                (1..count).map { i ->
-                    async(Dispatchers.IO) {
-                        gate.withPermit {
-                            val part = File("$prefix.%03d".format(i))
-                            // Random names: the channel never shows the original file name.
-                            val named = File(work, randomName())
-                            if (!part.renameTo(named)) throw IllegalStateException("Cannot prepare part $i")
-                            try {
-                                tg.sendFile(chatId, named.path).also { inFlight += it }
-                            } finally {
-                                named.delete()
-                            }
-                        }.also { progressTransfer(tid, finished.incrementAndGet().toFloat() / count) }
-                    }
-                }.awaitAll()
-            }
-        } finally {
-            for (i in 1..count) File("$prefix.%03d".format(i)).delete()
-        }
+    /** One upload in progress: parts are sent as they are produced, so only one part is on disk at a time. */
+    private class PartUpload(val tid: Long, val total: Long, val ids: MutableList<Long>) {
+        var bytes = 0L
     }
+    private var currentUpload: PartUpload? = null
+
+    /** Native side calls this when a part is finished. Uploads it, then deletes the local copy. */
+    fun uploadPartBlocking(path: String) {
+        val up = currentUpload ?: throw IllegalStateException("no upload in progress")
+        val part = File(path)
+        val named = File(work, randomName())   // random name: the channel never shows the original name
+        if (!part.renameTo(named)) throw IllegalStateException("Cannot prepare part")
+        try {
+            val id = runBlocking { tg.sendFile(chatId, named.path) }
+            inFlight += id
+            up.ids += id
+            up.bytes += named.length()
+        } finally {
+            named.delete()
+        }
+        if (up.total > 0) progressTransfer(up.tid, (up.bytes.toFloat() / up.total).coerceAtMost(1f))
+    }
+
+    /** Encrypts an open file descriptor and uploads it part by part. Returns the message ids in order. */
+    private suspend fun uploadFd(fd: Int, key: ByteArray, tid: Long, total: Long = 0L): List<Long> =
+        withContext(Dispatchers.IO) {
+            val prefix = File(work, randomName()).path
+            val up = PartUpload(tid, total, mutableListOf())
+            currentUpload = up
+            try {
+                NativeCore.encryptFdToParts(key, fd, prefix, partBytes())
+                up.ids
+            } catch (ex: Exception) {
+                // Failed mid-file: remove what was already uploaded so nothing is left half-written.
+                runCatching { tg.deleteMessages(chatId, up.ids.toLongArray()) }
+                throw ex
+            } finally {
+                currentUpload = null
+                val base = File(prefix).name
+                work.listFiles { f -> f.name.startsWith("$base.") }?.forEach { it.delete() }
+            }
+        }
 
     /** Creates the encrypted preview for one media URI and uploads it. Returns its message id, or 0 if none. */
     private suspend fun previewFor(uri: Uri, key: ByteArray): Long {
@@ -651,27 +667,60 @@ class T2DViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Encrypts a file that FTP uploaded and backs it up to the channel. Returns "" or the error. */
+    /** Files received over FTP wait here until the background worker uploads them to Telegram. */
+    private val ftpQueue = kotlinx.coroutines.channels.Channel<Pair<String, String>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+
+    /** One worker, one file at a time, in the order they arrived. Survives a vault lock (waits for it). */
+    private val ftpWorker = viewModelScope.launch(Dispatchers.IO) {
+        // Files still queued from before a restart go first.
+        File(ctx.filesDir, "ftp-queue").listFiles()?.forEach { f ->
+            val name = java.net.URLDecoder.decode(f.name.substringBeforeLast('.'), "UTF-8")
+            ftpQueue.trySend(name to f.path)
+        }
+        for ((name, path) in ftpQueue) {
+            while (metaKey == null || db == null) delay(1_000)
+            uploadQueued(name, path)
+        }
+    }
+
+    /** FTP STOR: take the file off the connection right away, so the phone can send the next one. */
     fun ftpStore(name: String, path: String): String {
-        val mk = metaKey ?: return "Vault is locked"
-        val d = db ?: return "Vault is not ready"
-        val f = File(path)
-        return runBlocking(Dispatchers.IO) {
-            val tid = addTransfer(name, upload = true)
-            try {
-                val fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
-                val parts = uploadFd(fd, mk, tid)
-                finishTransfer(tid)
-                val mime = android.webkit.MimeTypeMap.getSingleton()
-                    .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
-                // Negative id: never collides with MediaStore ids, which are positive.
-                d.entries.add(Entry(-System.nanoTime(), name, mime, f.length(), parts, System.currentTimeMillis() / 1000, 0, botMode))
-                saveDb(d)
-                _ui.update { it.copy(archive = d.entries.toList(), status = "Uploaded $name over FTP") }
-                ""
-            } catch (e: Exception) {
-                finishTransfer(tid, e.message ?: "Upload failed")
-                e.message ?: "Upload failed"
+        val q = File(ctx.filesDir, "ftp-queue").apply { mkdirs() }
+        val dest = File(q, java.net.URLEncoder.encode(name, "UTF-8") + "." + randomName())
+        val src = File(path)
+        try {
+            if (!src.renameTo(dest)) {
+                src.copyTo(dest, overwrite = true)
+                src.delete()
             }
+        } catch (ex: Exception) {
+            return ex.message ?: "Could not queue upload"
+        }
+        ftpQueue.trySend(name to dest.path)
+        _ui.update { it.copy(status = "Queued $name for Telegram") }
+        return ""
+    }
+
+    /** Encrypts and uploads one queued file, then adds it to the index. */
+    private suspend fun uploadQueued(name: String, path: String) {
+        val mk = metaKey ?: return
+        val d = db ?: return
+        val f = File(path)
+        val tid = addTransfer(name, upload = true)
+        try {
+            val fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
+            val parts = uploadFd(fd, mk, tid, f.length())
+            finishTransfer(tid)
+            val mime = android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+            // Negative id: never collides with MediaStore ids, which are positive.
+            d.entries.add(Entry(-System.nanoTime(), name, mime, f.length(), parts, System.currentTimeMillis() / 1000, 0, botMode))
+            saveDb(d)
+            _ui.update { it.copy(archive = d.entries.toList(), status = "Uploaded $name over FTP") }
+        } catch (e: Exception) {
+            finishTransfer(tid, e.message ?: "Upload failed")
+        } finally {
+            f.delete()
         }
     }
 

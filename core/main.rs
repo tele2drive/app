@@ -937,13 +937,13 @@ impl PartWriter {
         Self { prefix: prefix.to_string(), limit, idx: 0, written: 0, cur: None }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> R<()> {
+    fn write(&mut self, bytes: &[u8], on_part: &mut dyn FnMut(&str) -> R<()>) -> R<()> {
         let need_new = match self.cur {
             None => true,
             Some(_) => self.written > 0 && self.written + bytes.len() as u64 > self.limit,
         };
         if need_new {
-            self.open_next()?;
+            self.open_next(on_part)?;
         }
         let w = self.cur.as_mut().ok_or_else(|| "no part open".to_string())?;
         w.write_all(bytes).map_err(e)?;
@@ -951,10 +951,19 @@ impl PartWriter {
         Ok(())
     }
 
-    fn open_next(&mut self) -> R<()> {
+    /// Closes the current part (if any) and reports it, so it can be uploaded and deleted before the next one grows.
+    fn close_current(&mut self, on_part: &mut dyn FnMut(&str) -> R<()>) -> R<()> {
         if let Some(mut w) = self.cur.take() {
             w.flush().map_err(e)?;
+            drop(w);
+            let path = format!("{}.{:03}", self.prefix, self.idx);
+            on_part(&path)?;
         }
+        Ok(())
+    }
+
+    fn open_next(&mut self, on_part: &mut dyn FnMut(&str) -> R<()>) -> R<()> {
+        self.close_current(on_part)?;
         self.idx += 1;
         let path = format!("{}.{:03}", self.prefix, self.idx);
         self.cur = Some(BufWriter::new(File::create(&path).map_err(e)?));
@@ -962,21 +971,19 @@ impl PartWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> R<u32> {
-        if let Some(mut w) = self.cur.take() {
-            w.flush().map_err(e)?;
-        }
+    fn finish(mut self, on_part: &mut dyn FnMut(&str) -> R<()>) -> R<u32> {
+        self.close_current(on_part)?;
         Ok(self.idx)
     }
 }
 
 /// Encrypts the file behind `fd` into parts. Takes ownership of `fd` (closed on return).
-fn encrypt_fd_to_parts(key: &[u8], fd: i32, prefix: &str, limit: u64) -> R<u32> {
+fn encrypt_fd_to_parts(key: &[u8], fd: i32, prefix: &str, limit: u64, on_part: &mut dyn FnMut(&str) -> R<()>) -> R<u32> {
     // SAFETY: Kotlin passes a fd detached from ParcelFileDescriptor; nothing else owns it.
     let r = BufReader::new(unsafe { File::from_raw_fd(fd) });
     let mut out = PartWriter::new(prefix, limit);
-    encrypt_frames(key, r, |b| out.write(b))?;
-    out.finish()
+    encrypt_frames(key, r, |b| out.write(b, &mut *on_part))?;
+    out.finish(on_part)
 }
 
 fn encrypt_file(key: &[u8], input: &str, output: &str) -> R<()> {
@@ -1115,7 +1122,7 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_decryptFile(
 #[no_mangle]
 pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_encryptFdToParts(
     mut env: JNIEnv,
-    _class: JClass,
+    class: JClass,
     key: JByteArray,
     fd: jint,
     prefix: JString,
@@ -1124,7 +1131,19 @@ pub extern "system" fn Java_com_tele2drive_app_core_NativeCore_encryptFdToParts(
     let res: R<u32> = (|| {
         let k = env.convert_byte_array(&key).map_err(e)?;
         let p = jstr(&mut env, &prefix)?;
-        encrypt_fd_to_parts(&k, fd, &p, part_bytes as u64)
+        // Each finished part is handed to Kotlin (NativeCore.onPart), which uploads and deletes it.
+        let mut cb = |path: &str| -> R<()> {
+            let js = env.new_string(path).map_err(e)?;
+            env.call_static_method(
+                &class,
+                "onPart",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&js)],
+            )
+            .map_err(e)?;
+            Ok(())
+        };
+        encrypt_fd_to_parts(&k, fd, &p, part_bytes as u64, &mut cb)
     })();
     match res {
         Ok(n) => n as jint,

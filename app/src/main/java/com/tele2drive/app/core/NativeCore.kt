@@ -9,6 +9,9 @@ object NativeCore {
     @JvmStatic external fun encryptFile(key: ByteArray, input: String, output: String)
     @JvmStatic external fun decryptFile(key: ByteArray, input: String, output: String)
     /** Consumes [fd] (detached ParcelFileDescriptor). Writes prefix.001, prefix.002, ... Returns count. */
+    /** Called from native code once a part is complete. Uploads it (blocking) and deletes it. */
+    @JvmStatic fun onPart(path: String) = com.tele2drive.app.T2DEngine.vm.uploadPartBlocking(path)
+
     @JvmStatic external fun encryptFdToParts(key: ByteArray, fd: Int, prefix: String, partBytes: Long): Int
     @JvmStatic external fun concatParts(prefix: String, count: Int, output: String)
 
